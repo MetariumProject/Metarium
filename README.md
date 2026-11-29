@@ -12,7 +12,7 @@ Metarium is a [Substrate](https://github.com/paritytech/polkadot-sdk)-based bloc
 - a **custodian-metadata commit thread** that serializes concurrent writers behind an on-chain lock;
 - node reachability (`NodeInfoMap`), a bookUUID ↔ channel binding, and a membership reverse-index.
 
-It is **open-source software**: a sudo-governed solochain (AURA authoring + GRANDPA finality, validators managed via
+It is a **blockchain template**, distributed freely as **open-source software**: a sudo-governed solochain (AURA authoring + GRANDPA finality, validators managed via
 `pallet-validator-set`) that you **fork, name as your own chain, then compile and launch**. Nothing here is a
 live network — you generate your own genesis.
 
