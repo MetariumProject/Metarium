@@ -762,9 +762,10 @@ pub mod pallet {
 	/// fewer than this many ancestors, and the governance walk looks at most this many levels up.
 	pub const MAX_NAMESPACE_DEPTH: u32 = 8;
 
-	/// The cycle check walks further than the depth bound (a subtree moved as a whole can leave its
-	/// deepest descendants below MAX_NAMESPACE_DEPTH), and refuses if it cannot reach the root within it.
-	pub const MAX_NAMESPACE_WALK: u32 = 64;
+	// THE DEPTH INVARIANT: no channel ever has more than MAX_NAMESPACE_DEPTH ancestors. A channel is placed
+	// only under a parent with fewer than MAX_NAMESPACE_DEPTH ancestors, and only a channel with NO
+	// children may move (`channel_parent_set`), so a move never carries a subtree deeper than the bound.
+	// The governance walk therefore always reaches the root.
 
 	impl<T: Config> Pallet<T> {
 		/// The strict ancestors of `channel_id`, nearest first, at most `limit` of them.
@@ -788,11 +789,26 @@ pub mod pallet {
 		/// RECURSIVE: an admin of `/padimai` governs `/padimai/parann` and everything below it. A channel's
 		/// own actants do NOT govern it by this rule — they write to it; its admins live one level up.
 		pub fn is_namespace_governor(who: &T::AccountId, channel_id: u64) -> bool {
-			Self::namespace_ancestors(channel_id, MAX_NAMESPACE_DEPTH).into_iter().any(|ancestor| {
-				Channels::<T>::get(ancestor)
-					.map(|c| !c.archived && c.actants.contains(who))
-					.unwrap_or(false)
-			})
+			!Self::governing_ancestors(who, channel_id).is_empty()
+		}
+
+		/// The ancestors of `channel_id` through which `who` governs it (non-archived ancestor namespaces
+		/// that have `who` as an actant), nearest first.
+		fn governing_ancestors(who: &T::AccountId, channel_id: u64) -> Vec<u64> {
+			Self::namespace_ancestors(channel_id, MAX_NAMESPACE_DEPTH)
+				.into_iter()
+				.filter(|ancestor| {
+					Channels::<T>::get(ancestor)
+						.map(|c| !c.archived && c.actants.contains(who))
+						.unwrap_or(false)
+				})
+				.collect()
+		}
+
+		/// Is the signer the chain's custodian node for this channel: its custodian, still in the
+		/// custodian-set? It keeps root authority over every channel in its custody.
+		fn is_chain_custodian(who: &T::AccountId, channel: &ChannelInfoOf<T>) -> bool {
+			channel.custodian == *who && Self::is_node_in_custodian_set(who)
 		}
 
 		/// May `who` manage the seats (actants, listeners), pause state and configurator of `channel`?
@@ -813,12 +829,12 @@ pub mod pallet {
 		/// Check that `parent` can take `channel_id` as a child: it exists, is a namespace, is not archived,
 		/// is not the channel itself or below it, and is shallow enough.
 		fn ensure_valid_parent(channel_id: u64, parent: u64) -> Result<ChannelInfoOf<T>, DispatchError> {
-			ensure!(parent != channel_id, Error::<T>::NamespaceCycle);
 			let parent_info = Channels::<T>::get(parent).ok_or(Error::<T>::ChannelNotFound)?;
+			ensure!(parent != channel_id, Error::<T>::NamespaceCycle);
 			ensure!(NamespaceChannels::<T>::get(parent), Error::<T>::ParentNotANamespace);
 			ensure!(!parent_info.archived, Error::<T>::ParentArchived);
-			let walk = Self::namespace_ancestors(parent, MAX_NAMESPACE_WALK + 1);
-			ensure!((walk.len() as u32) <= MAX_NAMESPACE_WALK, Error::<T>::NamespaceTooDeep);
+			// by the depth invariant the walk reaches the root within MAX_NAMESPACE_DEPTH steps
+			let walk = Self::namespace_ancestors(parent, MAX_NAMESPACE_DEPTH + 1);
 			ensure!(!walk.contains(&channel_id), Error::<T>::NamespaceCycle);
 			ensure!((walk.len() as u32) < MAX_NAMESPACE_DEPTH, Error::<T>::NamespaceTooDeep);
 			Ok(parent_info)
@@ -842,7 +858,6 @@ pub mod pallet {
 		/// Create a channel under a namespace (`channel_added_under`; `channel_added` keeps its own body).
 		fn create_channel(
 			custodian: T::AccountId,
-			maker: T::AccountId,
 			configurator: T::AccountId,
 		) -> Result<u64, DispatchError> {
 			let channel_id: u64 = match <TotalChannels<T>>::get() {
@@ -863,7 +878,7 @@ pub mod pallet {
 				id: channel_id,
 				custodian: custodian.clone(),
 				configurator: configurator.clone(),
-				maker: maker.clone(),
+				maker: custodian.clone(),
 				archived: false,
 				paused: false,
 				actants: Vec::with_capacity(T::MaxActantsPerChannel::get() as usize)
@@ -881,12 +896,7 @@ pub mod pallet {
 				commit_policy: Default::default(),
 			};
 			<Channels<T>>::insert(channel_id, new_channel);
-			if custodian == maker {
-				Self::membership_add(&custodian, channel_id, ROLE_CUSTODIAN | ROLE_MAKER);
-			} else {
-				Self::membership_add(&custodian, channel_id, ROLE_CUSTODIAN);
-				Self::membership_add(&maker, channel_id, ROLE_MAKER);
-			}
+			Self::membership_add(&custodian, channel_id, ROLE_CUSTODIAN | ROLE_MAKER);
 			Self::membership_add(&configurator, channel_id, ROLE_CONFIGURATOR);
 			Self::deposit_event(Event::ChannelCreated(channel_id));
 			Ok(channel_id)
@@ -1460,6 +1470,8 @@ pub mod pallet {
 				.saturating_add(T::DbWeight::get().writes(1))
 				// the namespace governance walk: up to MAX_NAMESPACE_DEPTH parent links + ancestor channels.
 				.saturating_add(T::DbWeight::get().reads(2 * MAX_NAMESPACE_DEPTH as u64 + 1))
+				// the membership reverse index: the role moves from the old configurator to the new
+				.saturating_add(T::DbWeight::get().reads_writes(2, 2))
 		)]
 		pub fn channel_configurator_updated(
 			origin: OriginFor<T>,
@@ -1505,6 +1517,10 @@ pub mod pallet {
 			let mut updated_channel = channel.clone();
 			updated_channel.configurator = new_configurator.clone();
 			<Channels<T>>::insert(channel_id.clone(), updated_channel);
+
+			// Keep the membership reverse index true: the role moves from the old configurator to the new.
+			Self::membership_remove(&channel.configurator, channel_id, ROLE_CONFIGURATOR);
+			Self::membership_add(&new_configurator, channel_id, ROLE_CONFIGURATOR);
 
 			// EMIT EVENTS //
 
@@ -3373,9 +3389,10 @@ pub mod pallet {
 		// root authority over its own channels. Each act is a signed extrinsic, so delegation is enforced
 		// by the chain itself, not by a server.
 
-		/// Mark (true) or unmark (false) a channel as a namespace. By the channel's custodian (in the
-		/// custodian-set), its configurator, or a governor above it. A namespace with children cannot be
-		/// unmarked.
+		/// Mark (true) or unmark (false) a channel as a namespace. By the chain's custodian node that is its
+		/// custodian, or a governor above it — never by its configurator alone: marking gives the channel's
+		/// actants the power to create channels in the custodian's custody, so the custodian (or the
+		/// namespace tree it chartered) must opt in. A namespace with children cannot be unmarked.
 		#[pallet::call_index(36)]
 		#[pallet::weight(
 			Weight::from_parts(15_000_000, 0)
@@ -3391,8 +3408,7 @@ pub mod pallet {
 			ensure!(Self::is_node_in_scribe_set(&signer), Error::<T>::CallForbidden);
 			let channel = Channels::<T>::get(channel_id).ok_or(Error::<T>::ChannelNotFound)?;
 			ensure!(
-				(channel.custodian == signer && Self::is_node_in_custodian_set(&signer))
-					|| channel.configurator == signer
+				Self::is_chain_custodian(&signer, &channel)
 					|| Self::is_namespace_governor(&signer, channel_id),
 				Error::<T>::CallForbidden
 			);
@@ -3415,19 +3431,22 @@ pub mod pallet {
 
 		/// Place a channel under a namespace (`Some(parent)`), or take it back to the root (`None`).
 		///
-		/// Who may move the channel:
-		/// - while it sits under a namespace, a governor above it, or the chain's custodian node that is
-		///   its custodian — so a channel's own configurator cannot slip out of its namespace's governance;
-		/// - while it sits at the root, its custodian (in the custodian-set) or its configurator.
+		/// Only a channel with NO children moves (this keeps the depth invariant; move the children
+		/// first). Who may move it:
+		/// - the chain's custodian node that is its custodian: anywhere, including back to the root and
+		///   (the only way) from the root into a namespace;
+		/// - a governor, only WITHIN the subtree it governs: the new parent must be one of the namespaces
+		///   through which the signer governs the channel, or below one of them. So no admin can pull a
+		///   channel out from under the admins above it, and a configurator can never move its channel.
 		///
-		/// Moving INTO a namespace also needs the right to place there: the target's custodian,
-		/// configurator, admins (actants), or a governor above it. The target must be a namespace, not
-		/// archived, not the channel itself or anything below it, and shallower than MAX_NAMESPACE_DEPTH.
+		/// Everyone, the custodian included, also needs the right to place under the target (its custodian,
+		/// configurator, admins, or a governor above it). The target must be a namespace, not archived, not
+		/// the channel itself, and shallower than MAX_NAMESPACE_DEPTH.
 		#[pallet::call_index(37)]
 		#[pallet::weight(
 			Weight::from_parts(20_000_000, 0)
 				.saturating_add(T::DbWeight::get().reads(
-					4 + 4 * MAX_NAMESPACE_DEPTH as u64 + MAX_NAMESPACE_WALK as u64 + 2
+					6 + 5 * MAX_NAMESPACE_DEPTH as u64 + 2
 				))
 				.saturating_add(T::DbWeight::get().writes(3))
 		)]
@@ -3439,28 +3458,39 @@ pub mod pallet {
 			let signer = ensure_signed(origin)?;
 			ensure!(Self::is_node_in_scribe_set(&signer), Error::<T>::CallForbidden);
 			let channel = Channels::<T>::get(channel_id).ok_or(Error::<T>::ChannelNotFound)?;
-			let current = ChannelParent::<T>::get(channel_id);
-			ensure!(current != parent, Error::<T>::NamespaceStateUnchanged);
-
-			let is_chain_custodian = channel.custodian == signer && Self::is_node_in_custodian_set(&signer);
-			let may_move = if current.is_some() {
-				is_chain_custodian || Self::is_namespace_governor(&signer, channel_id)
-			} else {
-				is_chain_custodian || channel.configurator == signer
-			};
-			ensure!(may_move, Error::<T>::CallForbidden);
-
-			if let Some(p) = parent {
-				let parent_info = Self::ensure_valid_parent(channel_id, p)?;
-				ensure!(Self::may_place_under(&signer, p, &parent_info), Error::<T>::CallForbidden);
+			let custodian = Self::is_chain_custodian(&signer, &channel);
+			let governs_through = Self::governing_ancestors(&signer, channel_id);
+			ensure!(custodian || !governs_through.is_empty(), Error::<T>::CallForbidden);
+			ensure!(ChannelParent::<T>::get(channel_id) != parent, Error::<T>::NamespaceStateUnchanged);
+			ensure!(
+				NamespaceChildCount::<T>::get(channel_id) == 0,
+				Error::<T>::NamespaceHasChildren
+			);
+			match parent {
+				None => ensure!(custodian, Error::<T>::CallForbidden),
+				Some(p) => {
+					let parent_info = Self::ensure_valid_parent(channel_id, p)?;
+					// everyone, the custodian included, needs the right to place under the destination
+					// (on a chain with several custodians, one cannot squat in another's namespace)
+					ensure!(Self::may_place_under(&signer, p, &parent_info), Error::<T>::CallForbidden);
+					if !custodian {
+						// the destination must stay inside a subtree the signer governs the channel through
+						let mut within = Self::namespace_ancestors(p, MAX_NAMESPACE_DEPTH);
+						within.push(p);
+						ensure!(
+							governs_through.iter().any(|g| within.contains(g)),
+							Error::<T>::CallForbidden
+						);
+					}
+				},
 			}
 			Self::write_parent(channel_id, parent);
 			Ok(())
 		}
 
 		/// Seal (true) or unseal (false) a channel: a sealed channel inherits governance but not
-		/// membership (see `ChannelSealed`). By a governor above it, the chain's custodian node that is its
-		/// custodian, or — for a channel at the root — its configurator.
+		/// membership (see `ChannelSealed`). By a governor above it, or the chain's custodian node that is
+		/// its custodian.
 		#[pallet::call_index(38)]
 		#[pallet::weight(
 			Weight::from_parts(15_000_000, 0)
@@ -3475,11 +3505,9 @@ pub mod pallet {
 			let signer = ensure_signed(origin)?;
 			ensure!(Self::is_node_in_scribe_set(&signer), Error::<T>::CallForbidden);
 			let channel = Channels::<T>::get(channel_id).ok_or(Error::<T>::ChannelNotFound)?;
-			let at_root = ChannelParent::<T>::get(channel_id).is_none();
 			ensure!(
-				(channel.custodian == signer && Self::is_node_in_custodian_set(&signer))
-					|| Self::is_namespace_governor(&signer, channel_id)
-					|| (at_root && channel.configurator == signer),
+				Self::is_chain_custodian(&signer, &channel)
+					|| Self::is_namespace_governor(&signer, channel_id),
 				Error::<T>::CallForbidden
 			);
 			ensure!(ChannelSealed::<T>::get(channel_id) != sealed, Error::<T>::NamespaceStateUnchanged);
@@ -3494,15 +3522,16 @@ pub mod pallet {
 
 		/// Create a channel directly under a namespace — the delegated form of `channel_added`. The signer
 		/// needs the right to place under `parent` (its custodian, configurator, admins, or a governor above
-		/// it); it does NOT need to be in the custodian-set. The new channel's custodian is the parent's
-		/// custodian (the chain's custodian node keeps custody of every channel in its tree); the signer is
-		/// its maker; `configurator` must be a scribe.
+		/// it); it does NOT need to be in the custodian-set. The new channel's custodian AND maker are the
+		/// parent's custodian — exactly as `channel_added` makes them (the chain's custodian node keeps
+		/// custody of every channel in its tree, and no admin keeps a role that outlives their removal);
+		/// `configurator` must be a scribe.
 		#[pallet::call_index(39)]
 		#[pallet::weight(
 			Weight::from_parts(25_000_000, 0)
 				.saturating_add(Weight::from_parts(0, 3514))
 				.saturating_add(T::DbWeight::get().reads(
-					5 + 2 * MAX_NAMESPACE_DEPTH as u64 + MAX_NAMESPACE_WALK as u64 + 2
+					8 + 3 * MAX_NAMESPACE_DEPTH as u64 + 2
 				))
 				.saturating_add(T::DbWeight::get().writes(7))
 		)]
@@ -3517,8 +3546,7 @@ pub mod pallet {
 			// channel ids start at 1, so 0 never appears in the parent's ancestry.
 			let parent_info = Self::ensure_valid_parent(0, parent)?;
 			ensure!(Self::may_place_under(&signer, parent, &parent_info), Error::<T>::CallForbidden);
-			let channel_id =
-				Self::create_channel(parent_info.custodian.clone(), signer.clone(), configurator)?;
+			let channel_id = Self::create_channel(parent_info.custodian.clone(), configurator)?;
 			Self::write_parent(channel_id, Some(parent));
 			Ok(())
 		}

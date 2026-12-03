@@ -85,12 +85,13 @@ fn delegated_creation_places_the_channel_and_keeps_the_chain_custodian() {
 		assert_eq!(NamespaceChildCount::<Test>::get(padimai), 1);
 		assert_eq!(NamespaceChildCount::<Test>::get(parann), 1);
 		let info = Channels::<Test>::get(book).unwrap();
-		// custody stays with the chain's custodian node; the delegated creator is the maker
+		// custody AND the maker role stay with the chain's custodian node, as `channel_added` makes them:
+		// the delegated creator keeps no role that would outlive its removal as an admin
 		assert_eq!(info.custodian, CUSTODIAN);
-		assert_eq!(info.maker, PARANN_ADMIN);
+		assert_eq!(info.maker, CUSTODIAN);
 		assert_eq!(info.configurator, CONF);
-		assert_eq!(ChannelMembership::<Test>::get(CUSTODIAN, book), ROLE_CUSTODIAN);
-		assert_eq!(ChannelMembership::<Test>::get(PARANN_ADMIN, book), ROLE_MAKER);
+		assert_eq!(ChannelMembership::<Test>::get(CUSTODIAN, book), ROLE_CUSTODIAN | ROLE_MAKER);
+		assert_eq!(ChannelMembership::<Test>::get(PARANN_ADMIN, book), 0);
 		assert_eq!(ChannelMembership::<Test>::get(CONF, book), ROLE_CONFIGURATOR);
 	});
 }
@@ -259,13 +260,23 @@ fn creation_and_placement_need_the_right_to_place() {
 fn a_configurator_cannot_slip_out_of_its_namespace() {
 	new_test_ext().execute_with(|| {
 		let (_padimai, parann, book) = tree();
-		// CONF configures the book but governs nothing: it may not take the book back to the root
+		// CONF configures the book but governs nothing: it may not move the book at all
 		assert_noop!(
 			Metarium::channel_parent_set(RuntimeOrigin::signed(CONF), book, None),
 			Error::<Test>::CallForbidden
 		);
-		// a governor may
-		assert_ok!(Metarium::channel_parent_set(RuntimeOrigin::signed(PARANN_ADMIN), book, None));
+		// no admin, however high, can take a channel out of the tree: that would end the governance of
+		// every admin above it
+		assert_noop!(
+			Metarium::channel_parent_set(RuntimeOrigin::signed(PARANN_ADMIN), book, None),
+			Error::<Test>::CallForbidden
+		);
+		assert_noop!(
+			Metarium::channel_parent_set(RuntimeOrigin::signed(PADIMAI_ADMIN), book, None),
+			Error::<Test>::CallForbidden
+		);
+		// only the chain's custodian node may
+		assert_ok!(Metarium::channel_parent_set(RuntimeOrigin::signed(CUSTODIAN), book, None));
 		assert_eq!(ChannelParent::<Test>::get(book), None);
 		assert_eq!(NamespaceChildCount::<Test>::get(parann), 0);
 	});
@@ -275,29 +286,46 @@ fn a_configurator_cannot_slip_out_of_its_namespace() {
 fn moves_refuse_cycles_non_namespaces_and_no_ops() {
 	new_test_ext().execute_with(|| {
 		let (padimai, parann, book) = tree();
-		// padimai under its own child
+		// a channel with children never moves (it would carry its subtree past the depth bound) — not
+		// even for the custodian, and not even where a cycle would also stop it
 		assert_noop!(
 			Metarium::channel_parent_set(RuntimeOrigin::signed(CUSTODIAN), padimai, Some(parann)),
-			Error::<Test>::NamespaceCycle
+			Error::<Test>::NamespaceHasChildren
+		);
+		assert_noop!(
+			Metarium::channel_parent_set(RuntimeOrigin::signed(CUSTODIAN), parann, None),
+			Error::<Test>::NamespaceHasChildren
 		);
 		// under itself
 		assert_noop!(
-			Metarium::channel_parent_set(RuntimeOrigin::signed(PADIMAI_ADMIN), parann, Some(parann)),
+			Metarium::channel_parent_set(RuntimeOrigin::signed(PARANN_ADMIN), book, Some(book)),
 			Error::<Test>::NamespaceCycle
 		);
 		// under a plain book
+		assert_ok!(Metarium::channel_added_under(RuntimeOrigin::signed(PARANN_ADMIN), parann, CONF));
+		let plain = crate::TotalChannels::<Test>::get().unwrap();
 		assert_noop!(
-			Metarium::channel_parent_set(RuntimeOrigin::signed(PADIMAI_ADMIN), parann, Some(book)),
+			Metarium::channel_parent_set(RuntimeOrigin::signed(PARANN_ADMIN), book, Some(plain)),
 			Error::<Test>::ParentNotANamespace
 		);
 		// to where it already is
 		assert_noop!(
-			Metarium::channel_parent_set(RuntimeOrigin::signed(PADIMAI_ADMIN), parann, Some(padimai)),
+			Metarium::channel_parent_set(RuntimeOrigin::signed(PARANN_ADMIN), book, Some(parann)),
 			Error::<Test>::NamespaceStateUnchanged
 		);
 		// under a channel that does not exist
 		assert_noop!(
-			Metarium::channel_parent_set(RuntimeOrigin::signed(PADIMAI_ADMIN), parann, Some(999)),
+			Metarium::channel_parent_set(RuntimeOrigin::signed(PARANN_ADMIN), book, Some(999)),
+			Error::<Test>::ChannelNotFound
+		);
+		// a stranger learns nothing about the channel's state: it is refused first
+		assert_noop!(
+			Metarium::channel_parent_set(RuntimeOrigin::signed(STRANGER), book, Some(parann)),
+			Error::<Test>::CallForbidden
+		);
+		// creating under a channel that does not exist (0 is never a channel) says so
+		assert_noop!(
+			Metarium::channel_added_under(RuntimeOrigin::signed(CUSTODIAN), 0, CONF),
 			Error::<Test>::ChannelNotFound
 		);
 	});
@@ -392,5 +420,83 @@ fn channels_outside_any_namespace_behave_exactly_as_before() {
 			Error::<Test>::CallForbidden
 		);
 		assert_ok!(Metarium::channel_configurator_updated(RuntimeOrigin::signed(CUSTODIAN), plain, STRANGER));
+	});
+}
+
+#[test]
+fn a_governor_moves_channels_only_within_the_subtree_it_governs() {
+	new_test_ext().execute_with(|| {
+		let (padimai, parann, book) = tree();
+		// a sibling namespace /padimai/oar
+		assert_ok!(Metarium::channel_added_under(RuntimeOrigin::signed(PADIMAI_ADMIN), padimai, CONF));
+		let oar = crate::TotalChannels::<Test>::get().unwrap();
+		assert_ok!(Metarium::channel_namespace_marked(RuntimeOrigin::signed(PADIMAI_ADMIN), oar, true));
+		// parann's admin may not move its book out of parann into a sibling it does not govern
+		assert_noop!(
+			Metarium::channel_parent_set(RuntimeOrigin::signed(PARANN_ADMIN), book, Some(oar)),
+			Error::<Test>::CallForbidden
+		);
+		// padimai's admin governs both, so it may
+		assert_ok!(Metarium::channel_parent_set(RuntimeOrigin::signed(PADIMAI_ADMIN), book, Some(oar)));
+		assert_eq!(ChannelParent::<Test>::get(book), Some(oar));
+		assert_eq!(NamespaceChildCount::<Test>::get(parann), 0);
+		assert_eq!(NamespaceChildCount::<Test>::get(oar), 1);
+		// and parann's admin no longer reaches it
+		assert!(!Metarium::is_namespace_governor(&PARANN_ADMIN, book));
+	});
+}
+
+#[test]
+fn a_configurator_alone_can_neither_mark_a_namespace_nor_place_its_channel() {
+	new_test_ext().execute_with(|| {
+		let (padimai, _parann, _book) = tree();
+		let x = root_channel();
+		// marking would let x's actants create channels in the custodian's custody: the custodian decides
+		assert_noop!(
+			Metarium::channel_namespace_marked(RuntimeOrigin::signed(CONF), x, true),
+			Error::<Test>::CallForbidden
+		);
+		// CONF configures padimai too, but moving a root channel into a namespace is the custodian's act
+		assert_noop!(
+			Metarium::channel_parent_set(RuntimeOrigin::signed(CONF), x, Some(padimai)),
+			Error::<Test>::CallForbidden
+		);
+		assert_noop!(
+			Metarium::channel_sealed_set(RuntimeOrigin::signed(CONF), x, true),
+			Error::<Test>::CallForbidden
+		);
+	});
+}
+
+#[test]
+fn a_configurator_change_moves_the_role_in_the_membership_index() {
+	new_test_ext().execute_with(|| {
+		let (_padimai, _parann, book) = tree();
+		assert_eq!(ChannelMembership::<Test>::get(CONF, book), ROLE_CONFIGURATOR);
+		assert_ok!(Metarium::channel_configurator_updated(
+			RuntimeOrigin::signed(PARANN_ADMIN),
+			book,
+			STRANGER
+		));
+		assert_eq!(ChannelMembership::<Test>::get(CONF, book), 0);
+		assert_eq!(ChannelMembership::<Test>::get(STRANGER, book), ROLE_CONFIGURATOR);
+	});
+}
+
+#[test]
+fn even_the_custodian_needs_the_right_to_place_under_a_namespace() {
+	new_test_ext().execute_with(|| {
+		let (padimai, _parann, _book) = tree();
+		// a second custodian node on the same chain, with its own root channel
+		const OTHER_CUSTODIAN: u64 = 8;
+		scribe(OTHER_CUSTODIAN);
+		assert_ok!(Metarium::force_add_node_to_custodian_set(RuntimeOrigin::root(), OTHER_CUSTODIAN));
+		assert_ok!(Metarium::channel_added(RuntimeOrigin::signed(OTHER_CUSTODIAN), CONF));
+		let theirs = crate::TotalChannels::<Test>::get().unwrap();
+		// it may not squat in padimai, which it holds nothing in
+		assert_noop!(
+			Metarium::channel_parent_set(RuntimeOrigin::signed(OTHER_CUSTODIAN), theirs, Some(padimai)),
+			Error::<Test>::CallForbidden
+		);
 	});
 }
