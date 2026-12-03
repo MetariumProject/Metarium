@@ -12,6 +12,9 @@ mod mock;
 mod tests;
 
 #[cfg(test)]
+mod namespace_tests;
+
+#[cfg(test)]
 mod multisig_integration;
 
 #[cfg(feature = "runtime-benchmarks")]
@@ -521,7 +524,35 @@ pub mod pallet {
 	#[pallet::getter(fn is_arikuri_transfer_accepted)]
 	pub(super) type ArikuriTransferAccepted<T: Config> =
 		StorageDoubleMap<_, Blake2_128Concat, u64, Blake2_128Concat, Kuri<T>, bool, ValueQuery>;
-	
+
+	/// NAMESPACES — a namespace is a channel that may hold other channels.
+	///
+	/// A channel is marked a namespace in `NamespaceChannels`; any channel may name ONE namespace as its
+	/// parent in `ChannelParent`. The actants of a namespace are its admins: they govern every channel
+	/// under it, recursively (see `is_namespace_governor`). All four maps are additive — no existing
+	/// storage changes shape, so the upgrade needs no migration.
+	#[pallet::storage]
+	#[pallet::getter(fn is_namespace_channel)]
+	pub type NamespaceChannels<T> = StorageMap<_, Blake2_128Concat, u64, bool, ValueQuery>;
+
+	/// child channel → its parent namespace channel (absent: the channel sits at the chain's root).
+	#[pallet::storage]
+	#[pallet::getter(fn channel_parent)]
+	pub type ChannelParent<T> = StorageMap<_, Blake2_128Concat, u64, u64>;
+
+	/// namespace channel → how many channels name it as their parent (a namespace with children
+	/// cannot be unmarked).
+	#[pallet::storage]
+	#[pallet::getter(fn namespace_child_count)]
+	pub type NamespaceChildCount<T> = StorageMap<_, Blake2_128Concat, u64, u32, ValueQuery>;
+
+	/// A SEALED channel inherits governance but not membership: off-chain services (the index, the
+	/// custodian's seating) do not extend inherited content seats or key roots into it. The chain records
+	/// the flag; governance through the tree is unaffected by it.
+	#[pallet::storage]
+	#[pallet::getter(fn is_channel_sealed)]
+	pub type ChannelSealed<T> = StorageMap<_, Blake2_128Concat, u64, bool, ValueQuery>;
+
 	// Pallets use events to inform users when important changes are made.
 	// https://docs.substrate.io/main-docs/build/events-errors/
 	#[pallet::event]
@@ -577,7 +608,14 @@ pub mod pallet {
 		),
 		ArikurisTransferred(u64, u64, BoundedVec<Kuri<T>, T::MaxArikurisToTransfer>),
 		/// An account set which channel holds its inventory book: (account, channel_id).
-		PrincipalChannelSet(T::AccountId, u64)
+		PrincipalChannelSet(T::AccountId, u64),
+		/// A channel was marked (true) or unmarked (false) as a namespace: (channel_id, is_namespace).
+		ChannelNamespaceMarked(u64, bool),
+		/// A channel's parent namespace was set (Some) or cleared to the root (None):
+		/// (channel_id, parent).
+		ChannelParentSet(u64, Option<u64>),
+		/// A channel was sealed (true) or unsealed (false): (channel_id, sealed).
+		ChannelSealedSet(u64, bool),
 	}
 
 	// Errors inform users that something went wrong.
@@ -680,6 +718,18 @@ pub mod pallet {
 		MaxTransferableArikurisLimitExceeded,
 		/// 403 for a caller.
 		CallForbidden,
+		/// The named parent is not a namespace channel.
+		ParentNotANamespace,
+		/// The named parent is archived.
+		ParentArchived,
+		/// Setting this parent would put the channel under itself.
+		NamespaceCycle,
+		/// The parent is already MAX_NAMESPACE_DEPTH levels deep.
+		NamespaceTooDeep,
+		/// A namespace that still has children cannot be unmarked.
+		NamespaceHasChildren,
+		/// The channel is already in the requested state (namespace mark, parent or seal).
+		NamespaceStateUnchanged,
 	}
 
 	/// Genesis: pre-seed `PrincipalChannelOf` so a fresh chain resolves operators' inventory books
@@ -708,7 +758,150 @@ pub mod pallet {
 	pub const ROLE_ACTANT: u8 = 0b0000_1000;
 	pub const ROLE_LISTENER: u8 = 0b0001_0000;
 
+	/// How deep the namespace tree may go: a channel can be placed under a parent only when the parent has
+	/// fewer than this many ancestors, and the governance walk looks at most this many levels up.
+	pub const MAX_NAMESPACE_DEPTH: u32 = 8;
+
+	// THE DEPTH INVARIANT: no channel ever has more than MAX_NAMESPACE_DEPTH ancestors. A channel is placed
+	// only under a parent with fewer than MAX_NAMESPACE_DEPTH ancestors, and only a channel with NO
+	// children may move (`channel_parent_set`), so a move never carries a subtree deeper than the bound.
+	// The governance walk therefore always reaches the root.
+
 	impl<T: Config> Pallet<T> {
+		/// The strict ancestors of `channel_id`, nearest first, at most `limit` of them.
+		pub fn namespace_ancestors(channel_id: u64, limit: u32) -> Vec<u64> {
+			let mut out = Vec::new();
+			let mut current = channel_id;
+			while (out.len() as u32) < limit {
+				match ChannelParent::<T>::get(current) {
+					Some(parent) => {
+						out.push(parent);
+						current = parent;
+					},
+					None => break,
+				}
+			}
+			out
+		}
+
+		/// Does `who` govern `channel_id` through the namespace tree? True when `who` is an actant (an
+		/// admin) of any non-archived ancestor namespace within MAX_NAMESPACE_DEPTH levels. Governance is
+		/// RECURSIVE: an admin of `/padimai` governs `/padimai/parann` and everything below it. A channel's
+		/// own actants do NOT govern it by this rule — they write to it; its admins live one level up.
+		pub fn is_namespace_governor(who: &T::AccountId, channel_id: u64) -> bool {
+			!Self::governing_ancestors(who, channel_id).is_empty()
+		}
+
+		/// The ancestors of `channel_id` through which `who` governs it (non-archived ancestor namespaces
+		/// that have `who` as an actant), nearest first.
+		fn governing_ancestors(who: &T::AccountId, channel_id: u64) -> Vec<u64> {
+			Self::namespace_ancestors(channel_id, MAX_NAMESPACE_DEPTH)
+				.into_iter()
+				.filter(|ancestor| {
+					Channels::<T>::get(ancestor)
+						.map(|c| !c.archived && c.actants.contains(who))
+						.unwrap_or(false)
+				})
+				.collect()
+		}
+
+		/// Is the signer the chain's custodian node for this channel: its custodian, still in the
+		/// custodian-set? It keeps root authority over every channel in its custody.
+		fn is_chain_custodian(who: &T::AccountId, channel: &ChannelInfoOf<T>) -> bool {
+			channel.custodian == *who && Self::is_node_in_custodian_set(who)
+		}
+
+		/// May `who` manage the seats (actants, listeners), pause state and configurator of `channel`?
+		/// Its configurator always may; so may any governor through the namespace tree.
+		fn may_manage_seats(who: &T::AccountId, channel_id: u64, channel: &ChannelInfoOf<T>) -> bool {
+			channel.configurator == *who || Self::is_namespace_governor(who, channel_id)
+		}
+
+		/// May `who` place channels under `namespace_id` (create in it, move into it)? Its custodian,
+		/// its configurator, its own admins (actants), and any governor above it.
+		fn may_place_under(who: &T::AccountId, namespace_id: u64, namespace: &ChannelInfoOf<T>) -> bool {
+			namespace.custodian == *who
+				|| namespace.configurator == *who
+				|| namespace.actants.contains(who)
+				|| Self::is_namespace_governor(who, namespace_id)
+		}
+
+		/// Check that `parent` can take `channel_id` as a child: it exists, is a namespace, is not archived,
+		/// is not the channel itself or below it, and is shallow enough.
+		fn ensure_valid_parent(channel_id: u64, parent: u64) -> Result<ChannelInfoOf<T>, DispatchError> {
+			let parent_info = Channels::<T>::get(parent).ok_or(Error::<T>::ChannelNotFound)?;
+			ensure!(parent != channel_id, Error::<T>::NamespaceCycle);
+			ensure!(NamespaceChannels::<T>::get(parent), Error::<T>::ParentNotANamespace);
+			ensure!(!parent_info.archived, Error::<T>::ParentArchived);
+			// by the depth invariant the walk reaches the root within MAX_NAMESPACE_DEPTH steps
+			let walk = Self::namespace_ancestors(parent, MAX_NAMESPACE_DEPTH + 1);
+			ensure!(!walk.contains(&channel_id), Error::<T>::NamespaceCycle);
+			ensure!((walk.len() as u32) < MAX_NAMESPACE_DEPTH, Error::<T>::NamespaceTooDeep);
+			Ok(parent_info)
+		}
+
+		/// Re-parent `channel_id` (bookkeeping only; callers check authority first).
+		fn write_parent(channel_id: u64, parent: Option<u64>) {
+			if let Some(old) = ChannelParent::<T>::get(channel_id) {
+				NamespaceChildCount::<T>::mutate(old, |n| *n = n.saturating_sub(1));
+			}
+			match parent {
+				Some(p) => {
+					ChannelParent::<T>::insert(channel_id, p);
+					NamespaceChildCount::<T>::mutate(p, |n| *n = n.saturating_add(1));
+				},
+				None => ChannelParent::<T>::remove(channel_id),
+			}
+			Self::deposit_event(Event::ChannelParentSet(channel_id, parent));
+		}
+
+		/// Create a channel under a namespace (`channel_added_under`; `channel_added` keeps its own body).
+		fn create_channel(
+			custodian: T::AccountId,
+			configurator: T::AccountId,
+		) -> Result<u64, DispatchError> {
+			let channel_id: u64 = match <TotalChannels<T>>::get() {
+				None => 1,
+				Some(old) => old.checked_add(1).ok_or(Error::<T>::MaxChannelsExceeded)?,
+			};
+			<TotalChannels<T>>::put(channel_id);
+			let new_custodian_metadata_history: BoundedVec<
+				CustodianMetadataEntry<
+					BlockNumberFor<T>,
+					T::AccountId,
+					BoundedVec<u8, T::MaxKuriLength>,
+				>,
+				T::MaxCustodianMetadataHistoryLength,
+			> = Default::default();
+			let new_channel = ChannelInfo {
+				block_number: <frame_system::Pallet<T>>::block_number(),
+				id: channel_id,
+				custodian: custodian.clone(),
+				configurator: configurator.clone(),
+				maker: custodian.clone(),
+				archived: false,
+				paused: false,
+				actants: Vec::with_capacity(T::MaxActantsPerChannel::get() as usize)
+					.try_into()
+					.map_err(|_| Error::<T>::MaxActantsPerChannelExceeded)?,
+				listeners: Vec::with_capacity(T::MaxListenersPerChannel::get() as usize)
+					.try_into()
+					.map_err(|_| Error::<T>::MaxListenersPerChannelExceeded)?,
+				metadata: Default::default(),
+				custodian_metadata: Default::default(),
+				historical_custodian_metadata: new_custodian_metadata_history,
+				functional_metadata: Default::default(),
+				// The backward-compatible policy: AdHoc granularity, every-actant, unbounded anchor
+				// lag. The custodian/configurator may tighten any axis later.
+				commit_policy: Default::default(),
+			};
+			<Channels<T>>::insert(channel_id, new_channel);
+			Self::membership_add(&custodian, channel_id, ROLE_CUSTODIAN | ROLE_MAKER);
+			Self::membership_add(&configurator, channel_id, ROLE_CONFIGURATOR);
+			Self::deposit_event(Event::ChannelCreated(channel_id));
+			Ok(channel_id)
+		}
+
 		/// Record that `account` holds `role` in `channel_id` (the ChannelMembership reverse index).
 		fn membership_add(account: &T::AccountId, channel_id: u64, role: u8) {
 			ChannelMembership::<T>::mutate(account, channel_id, |flags| *flags |= role);
@@ -1275,6 +1468,10 @@ pub mod pallet {
 				.saturating_add(Weight::from_parts(0, 3514))
 				.saturating_add(T::DbWeight::get().reads(3))
 				.saturating_add(T::DbWeight::get().writes(1))
+				// the namespace governance walk: up to MAX_NAMESPACE_DEPTH parent links + ancestor channels.
+				.saturating_add(T::DbWeight::get().reads(2 * MAX_NAMESPACE_DEPTH as u64 + 1))
+				// the membership reverse index: the role moves from the old configurator to the new
+				.saturating_add(T::DbWeight::get().reads_writes(2, 2))
 		)]
 		pub fn channel_configurator_updated(
 			origin: OriginFor<T>,
@@ -1287,10 +1484,13 @@ pub mod pallet {
 			let signer = ensure_signed(origin)?;
 			ensure!(Self::is_node_in_scribe_set(&signer), Error::<T>::CallForbidden);
 
-			// check that the signer is already in the custodian-set.
-			// this check, although redundant, is included for consistency with the other functions.
-			// it is also included to catch unknown unknowns.
-			ensure!(Self::is_node_in_custodian_set(&signer), Error::<T>::CallForbidden);
+			// The error order callers have always seen is kept: a signer outside the custodian-set is
+			// refused before anything else UNLESS it governs the channel through the namespace tree.
+			let in_custodian_set = Self::is_node_in_custodian_set(&signer);
+			ensure!(
+				in_custodian_set || Self::is_namespace_governor(&signer, channel_id),
+				Error::<T>::CallForbidden
+			);
 
 			// check that the new_configurator is added to the scribe-set.
 			ensure!(
@@ -1303,8 +1503,13 @@ pub mod pallet {
 			// get the channel.
 			let channel = Channels::<T>::get(channel_id.clone()).ok_or(Error::<T>::ChannelNotFound)?;
 
-			// check that the signer is the channel custodian node.
-			ensure!(channel.custodian == signer, Error::<T>::CallForbidden);
+			// check that the signer is the channel's custodian node, or a governor through the namespace
+			// tree (an admin of an ancestor namespace).
+			ensure!(
+				(channel.custodian == signer && in_custodian_set)
+					|| Self::is_namespace_governor(&signer, channel_id),
+				Error::<T>::CallForbidden
+			);
 
 			// UPDATE STORAGE //
 
@@ -1312,6 +1517,10 @@ pub mod pallet {
 			let mut updated_channel = channel.clone();
 			updated_channel.configurator = new_configurator.clone();
 			<Channels<T>>::insert(channel_id.clone(), updated_channel);
+
+			// Keep the membership reverse index true: the role moves from the old configurator to the new.
+			Self::membership_remove(&channel.configurator, channel_id, ROLE_CONFIGURATOR);
+			Self::membership_add(&new_configurator, channel_id, ROLE_CONFIGURATOR);
 
 			// EMIT EVENTS //
 
@@ -1577,6 +1786,8 @@ pub mod pallet {
 				.saturating_add(Weight::from_parts(0, 3514))
 				.saturating_add(T::DbWeight::get().reads(2))
 				.saturating_add(T::DbWeight::get().writes(1))
+				// the namespace governance walk: up to MAX_NAMESPACE_DEPTH parent links + ancestor channels.
+				.saturating_add(T::DbWeight::get().reads(2 * MAX_NAMESPACE_DEPTH as u64 + 1))
 		)]
 		pub fn channel_pause_toggled(
 			origin: OriginFor<T>,
@@ -1594,8 +1805,8 @@ pub mod pallet {
 			// get the channel.
 			let channel = Channels::<T>::get(channel_id.clone()).ok_or(Error::<T>::ChannelNotFound)?;
 
-			// check that the signer is the channel's configurator.
-			ensure!(channel.configurator == signer, Error::<T>::CallForbidden);
+			// the configurator, or a governor through the namespace tree (an admin of an ancestor namespace).
+			ensure!(Self::may_manage_seats(&signer, channel_id, &channel), Error::<T>::CallForbidden);
 
 			// if the toggle_value is true, check that the channel is not already paused.
 			// if the toggle_value is false, check that the channel is not already unpaused.
@@ -1633,6 +1844,8 @@ pub mod pallet {
 				.saturating_add(Weight::from_parts(0, 3514))
 				.saturating_add(T::DbWeight::get().reads(2))
 				.saturating_add(T::DbWeight::get().writes(1))
+				// the namespace governance walk: up to MAX_NAMESPACE_DEPTH parent links + ancestor channels.
+				.saturating_add(T::DbWeight::get().reads(2 * MAX_NAMESPACE_DEPTH as u64 + 1))
 		)]
 		pub fn node_added_to_channel_actant_set(
 			origin: OriginFor<T>,
@@ -1653,8 +1866,8 @@ pub mod pallet {
 			// get the channel.
 			let channel = Channels::<T>::get(channel_id.clone()).ok_or(Error::<T>::ChannelNotFound)?;
 
-			// check that the signer is the channel's configurator.
-			ensure!(channel.configurator == signer, Error::<T>::CallForbidden);
+			// the configurator, or a governor through the namespace tree (an admin of an ancestor namespace).
+			ensure!(Self::may_manage_seats(&signer, channel_id, &channel), Error::<T>::CallForbidden);
 
 			// check that the actant_node is not already added to the channel's actant set.
 			ensure!(
@@ -1706,6 +1919,8 @@ pub mod pallet {
 				.saturating_add(Weight::from_parts(0, 3514))
 				.saturating_add(T::DbWeight::get().reads(2))
 				.saturating_add(T::DbWeight::get().writes(1))
+				// the namespace governance walk: up to MAX_NAMESPACE_DEPTH parent links + ancestor channels.
+				.saturating_add(T::DbWeight::get().reads(2 * MAX_NAMESPACE_DEPTH as u64 + 1))
 		)]
 		pub fn node_removed_from_channel_actant_set(
 			origin: OriginFor<T>,
@@ -1723,8 +1938,8 @@ pub mod pallet {
 			// get the channel.
 			let channel = Channels::<T>::get(channel_id.clone()).ok_or(Error::<T>::ChannelNotFound)?;
 
-			// check that the signer is the channel's configurator.
-			ensure!(channel.configurator == signer, Error::<T>::CallForbidden);
+			// the configurator, or a governor through the namespace tree (an admin of an ancestor namespace).
+			ensure!(Self::may_manage_seats(&signer, channel_id, &channel), Error::<T>::CallForbidden);
 
 			// check that the actant is already added to the channel's actant-set.
 			ensure!(
@@ -1776,6 +1991,8 @@ pub mod pallet {
 				.saturating_add(Weight::from_parts(0, 527805))
 				.saturating_add(T::DbWeight::get().reads(3))
 				.saturating_add(T::DbWeight::get().writes(2))
+				// the namespace governance walk: up to MAX_NAMESPACE_DEPTH parent links + ancestor channels.
+				.saturating_add(T::DbWeight::get().reads(2 * MAX_NAMESPACE_DEPTH as u64 + 1))
 		)]
 		pub fn node_added_to_channel_listener_set(
 			origin: OriginFor<T>,
@@ -1796,8 +2013,13 @@ pub mod pallet {
 			// get the channel.
 			let channel = Channels::<T>::get(channel_id.clone()).ok_or(Error::<T>::ChannelNotFound)?;
 
-			// check that the signer is the channel configurator.
-			ensure!(channel.configurator == signer, Error::<T>::CallForbidden);
+			// the configurator, a governor through the namespace tree, or — when this channel IS a namespace —
+			// one of its own admins (actants): a namespace's admins manage its members (listeners).
+			ensure!(
+				Self::may_manage_seats(&signer, channel_id, &channel)
+					|| (NamespaceChannels::<T>::get(channel_id) && channel.actants.contains(&signer)),
+				Error::<T>::CallForbidden
+			);
 
 			// check that the listener is not already added to the channel's listener-set.
 			ensure!(
@@ -1864,6 +2086,8 @@ pub mod pallet {
 				.saturating_add(Weight::from_parts(0, 527805))
 				.saturating_add(T::DbWeight::get().reads(3))
 				.saturating_add(T::DbWeight::get().writes(2))
+				// the namespace governance walk: up to MAX_NAMESPACE_DEPTH parent links + ancestor channels.
+				.saturating_add(T::DbWeight::get().reads(2 * MAX_NAMESPACE_DEPTH as u64 + 1))
 		)]
 		pub fn node_removed_from_channel_listener_set(
 			origin: OriginFor<T>,
@@ -1881,8 +2105,13 @@ pub mod pallet {
 			// Get the channel.
 			let channel = <Channels<T>>::get(channel_id.clone()).ok_or(Error::<T>::ChannelNotFound)?;
 
-			// check that the signer is a configurator for the channel.
-			ensure!(channel.configurator == signer, Error::<T>::CallForbidden);
+			// the configurator, a governor through the namespace tree, or — when this channel IS a namespace —
+			// one of its own admins (actants): a namespace's admins manage its members (listeners).
+			ensure!(
+				Self::may_manage_seats(&signer, channel_id, &channel)
+					|| (NamespaceChannels::<T>::get(channel_id) && channel.actants.contains(&signer)),
+				Error::<T>::CallForbidden
+			);
 
 			// check that the listener is already added to the channel's listener-set.
 			ensure!(
@@ -3149,6 +3378,176 @@ pub mod pallet {
 			Self::deposit_event(Event::ArikuriUpdatedByRoot(bounded_kuri));
 
 			// RETURN SUCCESSFUL DISPATCHRESULT //
+			Ok(())
+		}
+
+		/////// NAMESPACE FUNCTIONS ///////
+		//
+		// A namespace is a channel that holds other channels. Its actants are its ADMINS, and they govern
+		// every channel below it, recursively: they manage seats and configurators, place channels, and
+		// seal. The chain's custodian node (the channel's custodian, still in the custodian-set) keeps
+		// root authority over its own channels. Each act is a signed extrinsic, so delegation is enforced
+		// by the chain itself, not by a server.
+
+		/// Mark (true) or unmark (false) a channel as a namespace. By the chain's custodian node that is its
+		/// custodian, or a governor above it — never by its configurator alone: marking gives the channel's
+		/// actants the power to create channels in the custodian's custody, so the custodian (or the
+		/// namespace tree it chartered) must opt in. A namespace with children cannot be unmarked.
+		#[pallet::call_index(36)]
+		#[pallet::weight(
+			Weight::from_parts(15_000_000, 0)
+				.saturating_add(T::DbWeight::get().reads(3 + 2 * MAX_NAMESPACE_DEPTH as u64 + 1))
+				.saturating_add(T::DbWeight::get().writes(1))
+		)]
+		pub fn channel_namespace_marked(
+			origin: OriginFor<T>,
+			channel_id: u64,
+			is_namespace: bool,
+		) -> DispatchResult {
+			let signer = ensure_signed(origin)?;
+			ensure!(Self::is_node_in_scribe_set(&signer), Error::<T>::CallForbidden);
+			let channel = Channels::<T>::get(channel_id).ok_or(Error::<T>::ChannelNotFound)?;
+			ensure!(
+				Self::is_chain_custodian(&signer, &channel)
+					|| Self::is_namespace_governor(&signer, channel_id),
+				Error::<T>::CallForbidden
+			);
+			ensure!(
+				NamespaceChannels::<T>::get(channel_id) != is_namespace,
+				Error::<T>::NamespaceStateUnchanged
+			);
+			if !is_namespace {
+				ensure!(
+					NamespaceChildCount::<T>::get(channel_id) == 0,
+					Error::<T>::NamespaceHasChildren
+				);
+				NamespaceChannels::<T>::remove(channel_id);
+			} else {
+				NamespaceChannels::<T>::insert(channel_id, true);
+			}
+			Self::deposit_event(Event::ChannelNamespaceMarked(channel_id, is_namespace));
+			Ok(())
+		}
+
+		/// Place a channel under a namespace (`Some(parent)`), or take it back to the root (`None`).
+		///
+		/// Only a channel with NO children moves (this keeps the depth invariant; move the children
+		/// first). Who may move it:
+		/// - the chain's custodian node that is its custodian: anywhere, including back to the root and
+		///   (the only way) from the root into a namespace;
+		/// - a governor, only WITHIN the subtree it governs: the new parent must be one of the namespaces
+		///   through which the signer governs the channel, or below one of them. So no admin can pull a
+		///   channel out from under the admins above it, and a configurator can never move its channel.
+		///
+		/// Everyone, the custodian included, also needs the right to place under the target (its custodian,
+		/// configurator, admins, or a governor above it). The target must be a namespace, not archived, not
+		/// the channel itself, and shallower than MAX_NAMESPACE_DEPTH.
+		#[pallet::call_index(37)]
+		#[pallet::weight(
+			Weight::from_parts(20_000_000, 0)
+				.saturating_add(T::DbWeight::get().reads(
+					6 + 5 * MAX_NAMESPACE_DEPTH as u64 + 2
+				))
+				.saturating_add(T::DbWeight::get().writes(3))
+		)]
+		pub fn channel_parent_set(
+			origin: OriginFor<T>,
+			channel_id: u64,
+			parent: Option<u64>,
+		) -> DispatchResult {
+			let signer = ensure_signed(origin)?;
+			ensure!(Self::is_node_in_scribe_set(&signer), Error::<T>::CallForbidden);
+			let channel = Channels::<T>::get(channel_id).ok_or(Error::<T>::ChannelNotFound)?;
+			let custodian = Self::is_chain_custodian(&signer, &channel);
+			let governs_through = Self::governing_ancestors(&signer, channel_id);
+			ensure!(custodian || !governs_through.is_empty(), Error::<T>::CallForbidden);
+			ensure!(ChannelParent::<T>::get(channel_id) != parent, Error::<T>::NamespaceStateUnchanged);
+			ensure!(
+				NamespaceChildCount::<T>::get(channel_id) == 0,
+				Error::<T>::NamespaceHasChildren
+			);
+			match parent {
+				None => ensure!(custodian, Error::<T>::CallForbidden),
+				Some(p) => {
+					let parent_info = Self::ensure_valid_parent(channel_id, p)?;
+					// everyone, the custodian included, needs the right to place under the destination
+					// (on a chain with several custodians, one cannot squat in another's namespace)
+					ensure!(Self::may_place_under(&signer, p, &parent_info), Error::<T>::CallForbidden);
+					if !custodian {
+						// the destination must stay inside a subtree the signer governs the channel through
+						let mut within = Self::namespace_ancestors(p, MAX_NAMESPACE_DEPTH);
+						within.push(p);
+						ensure!(
+							governs_through.iter().any(|g| within.contains(g)),
+							Error::<T>::CallForbidden
+						);
+					}
+				},
+			}
+			Self::write_parent(channel_id, parent);
+			Ok(())
+		}
+
+		/// Seal (true) or unseal (false) a channel: a sealed channel inherits governance but not
+		/// membership (see `ChannelSealed`). By a governor above it, or the chain's custodian node that is
+		/// its custodian.
+		#[pallet::call_index(38)]
+		#[pallet::weight(
+			Weight::from_parts(15_000_000, 0)
+				.saturating_add(T::DbWeight::get().reads(4 + 2 * MAX_NAMESPACE_DEPTH as u64 + 1))
+				.saturating_add(T::DbWeight::get().writes(1))
+		)]
+		pub fn channel_sealed_set(
+			origin: OriginFor<T>,
+			channel_id: u64,
+			sealed: bool,
+		) -> DispatchResult {
+			let signer = ensure_signed(origin)?;
+			ensure!(Self::is_node_in_scribe_set(&signer), Error::<T>::CallForbidden);
+			let channel = Channels::<T>::get(channel_id).ok_or(Error::<T>::ChannelNotFound)?;
+			ensure!(
+				Self::is_chain_custodian(&signer, &channel)
+					|| Self::is_namespace_governor(&signer, channel_id),
+				Error::<T>::CallForbidden
+			);
+			ensure!(ChannelSealed::<T>::get(channel_id) != sealed, Error::<T>::NamespaceStateUnchanged);
+			if sealed {
+				ChannelSealed::<T>::insert(channel_id, true);
+			} else {
+				ChannelSealed::<T>::remove(channel_id);
+			}
+			Self::deposit_event(Event::ChannelSealedSet(channel_id, sealed));
+			Ok(())
+		}
+
+		/// Create a channel directly under a namespace — the delegated form of `channel_added`. The signer
+		/// needs the right to place under `parent` (its custodian, configurator, admins, or a governor above
+		/// it); it does NOT need to be in the custodian-set. The new channel's custodian AND maker are the
+		/// parent's custodian — exactly as `channel_added` makes them (the chain's custodian node keeps
+		/// custody of every channel in its tree, and no admin keeps a role that outlives their removal);
+		/// `configurator` must be a scribe.
+		#[pallet::call_index(39)]
+		#[pallet::weight(
+			Weight::from_parts(25_000_000, 0)
+				.saturating_add(Weight::from_parts(0, 3514))
+				.saturating_add(T::DbWeight::get().reads(
+					8 + 3 * MAX_NAMESPACE_DEPTH as u64 + 2
+				))
+				.saturating_add(T::DbWeight::get().writes(7))
+		)]
+		pub fn channel_added_under(
+			origin: OriginFor<T>,
+			parent: u64,
+			configurator: T::AccountId,
+		) -> DispatchResult {
+			let signer = ensure_signed(origin)?;
+			ensure!(Self::is_node_in_scribe_set(&signer), Error::<T>::CallForbidden);
+			ensure!(Self::is_node_in_scribe_set(&configurator), Error::<T>::InvalidNode);
+			// channel ids start at 1, so 0 never appears in the parent's ancestry.
+			let parent_info = Self::ensure_valid_parent(0, parent)?;
+			ensure!(Self::may_place_under(&signer, parent, &parent_info), Error::<T>::CallForbidden);
+			let channel_id = Self::create_channel(parent_info.custodian.clone(), configurator)?;
+			Self::write_parent(channel_id, Some(parent));
 			Ok(())
 		}
 	}

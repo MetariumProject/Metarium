@@ -21,8 +21,15 @@ impl_name    = "metarium"
 #        35 channel_commit_policy_set; call 33 survives as a granularity shim). 104 is skipped
 #        upstream: padimai-chain-testnet shipped its v5 as 104, and one artifact must upgrade
 #        both it (104→105) and pre-v5 chains (103→105).
+#   106, 107: used outside the template — 106 by prepared tenant artifacts (iyalkodi runtime-v106),
+#        107 by mummai's live runtime (built from fed5ec47). Skipped here so one number sits above
+#        every live chain.
+#   108: namespaces — a channel can be marked a namespace and hold channels (parent pointer, depth ≤ 8);
+#        a namespace's actants govern everything below it, recursively (seats, configurator, pause,
+#        placement, seal). Additive storage, no migration. New calls 36 channel_namespace_marked,
+#        37 channel_parent_set, 38 channel_sealed_set, 39 channel_added_under.
 #   (since: MaxCommitSize 1 GiB → 1 TiB; Ledger-ready builds; VERSION from this manifest)
-spec_version = 105
+spec_version = 108
 impl_version = 4
 
 [token]
