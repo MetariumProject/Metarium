@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/metarium-lockup.png" width="260" alt="metarium" />
+</p>
+
 # Metarium
 
 Metarium is a [Substrate](https://github.com/paritytech/polkadot-sdk)-based blockchain. Its runtime adds
@@ -8,7 +12,7 @@ Metarium is a [Substrate](https://github.com/paritytech/polkadot-sdk)-based bloc
 - a **custodian-metadata commit thread** that serializes concurrent writers behind an on-chain lock;
 - node reachability (`NodeInfoMap`), a bookUUID ↔ channel binding, and a membership reverse-index.
 
-It is a **template**: a sudo-governed solochain (AURA authoring + GRANDPA finality, validators managed via
+It is a **blockchain template**, distributed freely as **open-source software**: a sudo-governed solochain (AURA authoring + GRANDPA finality, validators managed via
 `pallet-validator-set`) that you **fork, name as your own chain, then compile and launch**. Nothing here is a
 live network — you generate your own genesis.
 
@@ -53,13 +57,13 @@ Metarium runtime and pallet added. Anyone may clone, rename, build, run, and for
 See [`templates/solochain/README.md`](templates/solochain/README.md) for node details.
 
 ## Credits
-Metarium is a product of [Portkey Technologies Pte Ltd](https://portkey.sg).
+Metarium is developed by [Portkey Technologies Pte Ltd](https://portkey.sg) and powers every [mnem](https://mnem.com) installation.
 
-Metarium is created and maintained by **Vignesh Sundaresan (Metakovan)** —
+Metarium is authored and maintained by **Vignesh Sundaresan (Metakovan)** —
 [vigneshsundaresan.net](https://vigneshsundaresan.net) · [metakovan.net](https://metakovan.net).
 
 **Forking this repo?** Please keep [`NOTICE`](NOTICE) and the license copyright lines intact, and credit
-**Vignesh Sundaresan (Metakovan)** as the creator of Metarium in your fork's README, docs, or chain/about
+**Vignesh Sundaresan (Metakovan)** as the author of Metarium in your fork's README, docs, or chain/about
 page, linking back to https://github.com/MetariumProject/Metarium.
 
 ## License
