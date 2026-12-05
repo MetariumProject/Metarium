@@ -28,8 +28,12 @@ impl_name    = "metarium"
 #        a namespace's actants govern everything below it, recursively (seats, configurator, pause,
 #        placement, seal). Additive storage, no migration. New calls 36 channel_namespace_marked,
 #        37 channel_parent_set, 38 channel_sealed_set, 39 channel_added_under.
+#   109: post-quantum keys — new pallet-pq-keys (index 13): an account binds an ML-DSA-87 (FIPS 204)
+#        key to its SAME address, with a proof of possession; rotate/revoke need the bound key;
+#        Root can only open/close new bindings. Additive storage, no migration. Calls 13.0 bind,
+#        13.1 rotate, 13.2 revoke, 13.3 set_binding_open.
 #   (since: MaxCommitSize 1 GiB → 1 TiB; Ledger-ready builds; VERSION from this manifest)
-spec_version = 108
+spec_version = 109
 impl_version = 4
 
 [token]
