@@ -290,3 +290,17 @@ impl pallet_multisig::Config for Runtime {
 	type WeightInfo = pallet_multisig::weights::SubstrateWeight<Runtime>;
 	type BlockNumberProvider = System;
 }
+
+/// Quantum-safe keys (runtime 109): an account binds an ML-DSA-87 key to its own address, signed by
+/// both the new key and the account's own key. Root may only open or close NEW bindings; it has no
+/// way to bind, rotate or revoke someone's key (that would be an sr25519 door around the
+/// quantum-safe one).
+impl pallet_pq_keys::Config for Runtime {
+	type RuntimeEvent = RuntimeEvent;
+	type AdminOrigin = EnsureRoot<AccountId>;
+	// `bind` needs the account's own signature too, so Root's `sudo_as` cannot bind for anyone.
+	type OwnerSignature = Signature;
+	type WeightInfo = pallet_pq_keys::weights::SubstrateWeight<Runtime>;
+	#[cfg(feature = "runtime-benchmarks")]
+	type BenchmarkHelper = pallet_pq_keys::KeystoreSr25519;
+}

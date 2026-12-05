@@ -32,6 +32,7 @@ pallet-aura = { workspace = true }
 pallet-balances = { workspace = true }
 pallet-grandpa = { workspace = true }
 pallet-metarium = { workspace = true }
+pallet-pq-keys = { workspace = true }
 pallet-nfts = { workspace = true }
 pallet-session = { workspace = true }
 pallet-sudo = { workspace = true }
@@ -86,6 +87,7 @@ std = [
 	"pallet-balances/std",
 	"pallet-grandpa/std",
 	"pallet-metarium/std",
+	"pallet-pq-keys/std",
 	"pallet-nfts/std",
 	"pallet-session/std",
 	"pallet-sudo/std",
@@ -121,6 +123,7 @@ runtime-benchmarks = [
 	"pallet-balances/runtime-benchmarks",
 	"pallet-grandpa/runtime-benchmarks",
 	"pallet-metarium/runtime-benchmarks",
+	"pallet-pq-keys/runtime-benchmarks",
 	"pallet-nfts/runtime-benchmarks",
 	"pallet-session/runtime-benchmarks",
 	"pallet-sudo/runtime-benchmarks",
@@ -140,6 +143,7 @@ try-runtime = [
 	"pallet-balances/try-runtime",
 	"pallet-grandpa/try-runtime",
 	"pallet-metarium/try-runtime",
+	"pallet-pq-keys/try-runtime",
 	"pallet-nfts/try-runtime",
 	"pallet-session/try-runtime",
 	"pallet-sudo/try-runtime",
