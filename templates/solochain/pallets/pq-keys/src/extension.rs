@@ -1,6 +1,6 @@
 //! The transaction extension that authorises [`Call::dispatch_as`].
 
-use crate::{Authorized, Bindings, Call, Config, Epochs, Pallet, WeightInfo};
+use crate::{Authorized, Bindings, Call, Config, Dispatching, Epochs, Pallet, WeightInfo};
 use codec::{Decode, DecodeWithMemTracking, Encode, Output};
 use frame_support::{
 	dispatch::DispatchInfo, pallet_prelude::TransactionSource, traits::IsSubType, weights::Weight,
@@ -10,7 +10,7 @@ use frame_system::RawOrigin;
 use scale_info::TypeInfo;
 use sp_runtime::{
 	traits::{
-		AsTransactionAuthorizedOrigin, DispatchInfoOf, Dispatchable, Implication,
+		AsSystemOriginSigner, AsTransactionAuthorizedOrigin, DispatchInfoOf, Dispatchable, Implication,
 		PostDispatchInfoOf, TransactionExtension, ValidateResult,
 	},
 	transaction_validity::{InvalidTransaction, TransactionValidityError, ValidTransaction},
@@ -21,11 +21,13 @@ use sp_runtime::{
 pub const INVALID_NOT_BOUND: u8 = 110;
 /// `InvalidTransaction::Custom` code: the key in the call is not the account's bound key.
 pub const INVALID_KEY_MISMATCH: u8 = 111;
+/// `InvalidTransaction::Custom` code: the account is `pq_only` and this is a plain signed transaction.
+pub const INVALID_PQ_ONLY: u8 = 112;
 
 type CallOf<T> = <T as frame_system::Config>::RuntimeCall;
 
-/// Authorises a general transaction whose call is [`Call::dispatch_as`], and passes every other
-/// transaction through untouched.
+/// Authorises a general transaction whose call is [`Call::dispatch_as`], refuses the plain signed
+/// transactions of a `pq_only` account, and passes every other transaction through untouched.
 ///
 /// It checks the account's own signature and its bound key's over [`Pallet::dispatch_message`], then
 /// sets the origin to `Signed(account)`, so the extensions after it treat the transaction as any
@@ -68,6 +70,7 @@ impl<T> Default for AuthorizeBoundKey<T> {
 impl<T: Config + Send + Sync> TransactionExtension<CallOf<T>> for AuthorizeBoundKey<T>
 where
 	CallOf<T>: Dispatchable<Info = DispatchInfo> + IsSubType<Call<T>>,
+	T::RuntimeOrigin: AsSystemOriginSigner<T::AccountId>,
 {
 	const IDENTIFIER: &'static str = "AuthorizeBoundKey";
 	type Implicit = ();
@@ -83,7 +86,7 @@ where
 			Some(Call::dispatch_as { call, .. }) => T::WeightInfo::authorize_bound_key(
 				(call.encoded_size() as u32).saturating_add(EXTENSION_DATA_LEN),
 			),
-			_ => Weight::zero(),
+			_ => T::WeightInfo::check_pq_only(),
 		}
 	}
 
@@ -97,6 +100,10 @@ where
 		inherited_implication: &impl Implication,
 		_source: TransactionSource,
 	) -> ValidateResult<Self::Val, CallOf<T>> {
+		// Signed before it got here means signed the plain way.
+		if origin.as_system_origin_signer().is_some_and(Pallet::<T>::is_pq_only) {
+			return Err(InvalidTransaction::Custom(INVALID_PQ_ONLY).into());
+		}
 		let Some(Call::dispatch_as { account, nonce, call, pk, owner_signature, signature }) =
 			call.is_sub_type()
 		else {
@@ -172,6 +179,7 @@ where
 		// `dispatch_as` takes it, but not if it failed (rolled back) or never ran (call filter).
 		if pre {
 			Authorized::<T>::kill();
+			Dispatching::<T>::kill();
 		}
 		Ok(Weight::zero())
 	}

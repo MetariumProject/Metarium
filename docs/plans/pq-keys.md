@@ -60,7 +60,7 @@ because an attacker could bind their own. Binding is the step with a deadline.
 
 ## What it does not do yet
 
-- **Authorise transactions:** runtime 110 adds `dispatch_as`; a per-account `pq_only` flag is planned. The points this
+- **Authorise transactions:** runtime 110 adds `dispatch_as` and `set_pq_only`. The points this
   page left open for it are settled in [bound-key-dispatch.md](bound-key-dispatch.md).
 - **Cutover:** refuse sr25519 everywhere, close binding, freeze unbound accounts, and turn off
   `pallet-nfts` pre-signed mints (or move them to the hybrid scheme).

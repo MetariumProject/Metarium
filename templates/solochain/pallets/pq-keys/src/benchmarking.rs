@@ -15,7 +15,9 @@ use frame_support::{
 	BoundedVec,
 };
 use frame_system::{Call as SystemCall, RawOrigin};
-use sp_runtime::traits::{Dispatchable, TransactionExtension, TxBaseImplication};
+use sp_runtime::traits::{
+	AsSystemOriginSigner, Dispatchable, TransactionExtension, TxBaseImplication,
+};
 use ml_dsa::{Keypair as _, MlDsa87, Seed, SigningKey};
 
 fn key(n: u8) -> SigningKey<MlDsa87> {
@@ -73,6 +75,7 @@ fn dispatch_as_call<T: Config>(who: &T::AccountId, sk: &SigningKey<MlDsa87>, l: 
 	T: Send + Sync,
 	<T as frame_system::Config>::RuntimeCall:
 		Dispatchable<Info = DispatchInfo> + GetDispatchInfo + IsSubType<Call<T>> + From<Call<T>>,
+	T::RuntimeOrigin: AsSystemOriginSigner<T::AccountId>,
 )]
 mod benchmarks {
 	use super::*;
@@ -175,6 +178,39 @@ mod benchmarks {
 			ext.prepare(val, &origin, &call, &info, 0).expect("prepared");
 		}
 		assert_eq!(Authorized::<T>::get(), Some(who));
+	}
+
+	#[benchmark]
+	fn set_pq_only() {
+		let who = T::BenchmarkHelper::owner();
+		bound::<T>(&who, &key(1));
+		Dispatching::<T>::put(&who);
+		#[extrinsic_call]
+		_(RawOrigin::Signed(who.clone()), true);
+		assert!(PqKeys::<T>::is_pq_only(&who));
+	}
+
+	/// What every other transaction pays: the `pq_only` read of its signer.
+	#[benchmark]
+	fn check_pq_only() {
+		let who = T::BenchmarkHelper::owner();
+		let call: <T as frame_system::Config>::RuntimeCall =
+			SystemCall::<T>::remark { remark: vec![] }.into();
+		let info = call.get_dispatch_info();
+		let ext = AuthorizeBoundKey::<T>::new();
+		#[block]
+		{
+			ext.validate(
+				RawOrigin::Signed(who).into(),
+				&call,
+				&info,
+				0,
+				(),
+				&TxBaseImplication(()),
+				TransactionSource::External,
+			)
+			.expect("not pq_only");
+		}
 	}
 
 	impl_benchmark_test_suite!(PqKeys, crate::mock::new_test_ext(), crate::mock::Test);

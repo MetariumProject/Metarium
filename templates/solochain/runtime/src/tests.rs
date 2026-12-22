@@ -203,6 +203,7 @@ fn apply(tx: UncheckedExtrinsic) -> Result<(), DispatchError> {
 	assert_ok!(validate(tx.clone()));
 	let result = Executive::apply_extrinsic(tx).expect("valid");
 	assert!(!Authorized::<Runtime>::exists(), "never outlives its transaction");
+	assert!(!pallet_pq_keys::Dispatching::<Runtime>::exists(), "nor does this");
 	result
 }
 
@@ -652,5 +653,209 @@ fn sudo_works_through_the_bound_key_and_stays_free() {
 		assert!(!pallet_pq_keys::BindingOpen::<Runtime>::get());
 		// `sudo` refunds its fee; the wrapper passes that on
 		assert_eq!(free(&alice), before);
+	});
+}
+
+// ---- pq_only ----
+
+fn set_pq_only(on: bool) -> RuntimeCall {
+	PqCall::set_pq_only { on }.into()
+}
+
+const PQ_ONLY: InvalidTransaction = InvalidTransaction::Custom(pallet_pq_keys::INVALID_PQ_ONLY);
+
+#[test]
+fn a_pq_only_account_signs_only_through_its_bound_key() {
+	new_test_ext().execute_with(|| {
+		let (alice, k) = (Alice.to_account_id(), key(1));
+		bind(&Alice.pair(), &k);
+		let pooled = plain(&Alice.pair(), remark(1), 2);
+		// off by default, and a plain signature cannot turn it on
+		assert!(!PqKeys::is_pq_only(&alice));
+		assert_eq!(
+			apply(plain(&Alice.pair(), set_pq_only(true), 0)).unwrap_err().stripped(),
+			not_authorized().stripped()
+		);
+
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &k, set_pq_only(true), 1, 0).tx()));
+		assert!(PqKeys::is_pq_only(&alice));
+		// one signed before the flag was set is refused too
+		assert_eq!(invalid(pooled), PQ_ONLY);
+		assert_eq!(invalid(plain(&Alice.pair(), set_pq_only(false), 2)), PQ_ONLY);
+		// a dispatch_as in a plain signed transaction is still a plain signed transaction
+		let wrapped = Hybrid::new(&Alice.pair(), &k, remark(1), 2, 0).as_call();
+		assert_eq!(invalid(plain(&Alice.pair(), wrapped, 2)), PQ_ONLY);
+		assert_eq!(nonce(&alice), 2);
+
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &k, remark(1), 2, 0).tx()));
+		// nobody else is affected
+		assert_ok!(apply(plain(&Bob.pair(), remark(1), 0)));
+
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &k, set_pq_only(false), 3, 0).tx()));
+		assert_ok!(apply(plain(&Alice.pair(), remark(1), 4)));
+	});
+}
+
+#[test]
+fn a_pq_only_account_keeps_a_way_to_sign() {
+	new_test_ext().execute_with(|| {
+		let (alice, k1, k2) = (Alice.to_account_id(), key(1), key(2));
+		bind(&Alice.pair(), &k1);
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &k1, set_pq_only(true), 0, 0).tx()));
+		let revoke = |k: &PqKey| -> RuntimeCall {
+			let epoch = Epochs::<Runtime>::get(&alice);
+			let message = PqKeys::revoke_message(&alice, epoch, &pk_hash(k));
+			PqCall::revoke {
+				pk: pk(k).try_into().unwrap(),
+				signature: pq_sign(k, &message).try_into().unwrap(),
+			}
+			.into()
+		};
+		// revoke is refused, and a failing inner call leaves nothing behind (`apply` checks)
+		assert_eq!(
+			apply(Hybrid::new(&Alice.pair(), &k1, revoke(&k1), 1, 0).tx()).unwrap_err().stripped(),
+			DispatchError::from(pallet_pq_keys::Error::<Runtime>::PqOnlyAccount).stripped()
+		);
+		// rotate hands over, and the flag stays
+		let epoch = Epochs::<Runtime>::get(&alice);
+		let rotate = PqCall::rotate {
+			old_pk: pk(&k1).try_into().unwrap(),
+			old_signature: pq_sign(
+				&k1,
+				&PqKeys::rotate_message(&alice, epoch, &pk_hash(&k1), PqScheme::MlDsa87, &pk_hash(&k2)),
+			)
+			.try_into()
+			.unwrap(),
+			new_scheme: PqScheme::MlDsa87,
+			new_pk: pk(&k2).try_into().unwrap(),
+			new_proof: pq_sign(
+				&k2,
+				&PqKeys::bind_message(&alice, PqScheme::MlDsa87, epoch, &pk_hash(&k2)),
+			)
+			.try_into()
+			.unwrap(),
+		};
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &k1, rotate.into(), 2, 0).tx()));
+		assert_eq!(invalid(plain(&Alice.pair(), remark(1), 3)), PQ_ONLY);
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &k2, remark(1), 3, 0).tx()));
+
+		// a flag left without a key (109's `revoke`, after a rollback) does not lock it out
+		Bindings::<Runtime>::remove(&alice);
+		assert_ok!(apply(plain(&Alice.pair(), remark(1), 4)));
+	});
+}
+
+#[test]
+fn nobody_sets_pq_only_for_someone_else() {
+	new_test_ext().execute_with(|| {
+		bind(&Alice.pair(), &key(1));
+		// Alice is Root: through her own bound key, `sudo_as` still does not reach Bob's flag
+		let for_bob: RuntimeCall = pallet_sudo::Call::sudo_as {
+			who: Bob.to_account_id().into(),
+			call: Box::new(set_pq_only(true)),
+		}
+		.into();
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &key(1), for_bob, 0, 0).tx()));
+		assert!(!PqKeys::is_pq_only(&Bob.to_account_id()));
+	});
+}
+
+#[test]
+fn a_pq_only_sudo_and_multisig_member_act_through_dispatch_as() {
+	new_test_ext().execute_with(|| {
+		let (alice, bob, k) = (Alice.to_account_id(), Bob.to_account_id(), key(1));
+		bind(&Alice.pair(), &k);
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &k, set_pq_only(true), 0, 0).tx()));
+
+		let sudo: RuntimeCall = pallet_sudo::Call::sudo {
+			call: Box::new(PqCall::set_binding_open { open: false }.into()),
+		}
+		.into();
+		assert_eq!(invalid(plain(&Alice.pair(), sudo.clone(), 1)), PQ_ONLY);
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &k, sudo, 1, 0).tx()));
+		assert!(!pallet_pq_keys::BindingOpen::<Runtime>::get());
+
+		// a 2-of-2 of Alice and Bob sends 1 MAI: Alice approves with both keys, Bob plainly
+		let mut members = vec![alice.clone(), bob.clone()];
+		members.sort();
+		let shared = Multisig::multi_account_id(&members, 2);
+		assert_ok!(apply(plain(
+			&Bob.pair(),
+			BalancesCall::transfer_keep_alive { dest: shared.into(), value: 5 * UNIT }.into(),
+			0
+		)));
+		let approve = |other: &AccountId, timepoint| -> RuntimeCall {
+			pallet_multisig::Call::as_multi {
+				threshold: 2,
+				other_signatories: vec![other.clone()],
+				maybe_timepoint: timepoint,
+				call: Box::new(send(UNIT)),
+				max_weight: frame_support::weights::Weight::from_parts(1_000_000_000, 10_000),
+			}
+			.into()
+		};
+		let timepoint = Multisig::timepoint();
+		assert_ok!(apply(plain(&Bob.pair(), approve(&alice, None), 1)));
+		assert_eq!(invalid(plain(&Alice.pair(), approve(&bob, Some(timepoint)), 2)), PQ_ONLY);
+		assert_ok!(apply(
+			Hybrid::new(&Alice.pair(), &k, approve(&bob, Some(timepoint)), 2, 0).tx()
+		));
+		assert_eq!(free(&Charlie.to_account_id()), UNIT);
+	});
+}
+
+#[test]
+fn pre_signed_nft_calls_of_a_pq_only_signer_are_refused() {
+	use frame_support::traits::Contains;
+	new_test_ext().execute_with(|| {
+		let (alice, k) = (Alice.to_account_id(), key(1));
+		bind(&Alice.pair(), &k);
+		let call: RuntimeCall = pallet_nfts::Call::set_attributes_pre_signed {
+			data: pallet_nfts::PreSignedAttributes {
+				collection: 0,
+				item: 0,
+				attributes: vec![],
+				namespace: pallet_nfts::AttributeNamespace::CollectionOwner,
+				deadline: 100,
+			},
+			signature: Alice.pair().sign(b"").into(),
+			signer: alice.clone(),
+		}
+		.into();
+		let mint: RuntimeCall = pallet_nfts::Call::mint_pre_signed {
+			mint_data: Box::new(pallet_nfts::PreSignedMint {
+				collection: 0,
+				item: 0,
+				attributes: vec![],
+				metadata: vec![],
+				only_account: None,
+				deadline: 100,
+				mint_price: None,
+			}),
+			signature: Alice.pair().sign(b"").into(),
+			signer: alice.clone(),
+		}
+		.into();
+		let filtered = || frame_system::Error::<Runtime>::CallFiltered;
+		let by_bob = |call: &RuntimeCall, n| apply(plain(&Bob.pair(), call.clone(), n)).unwrap_err();
+		for (i, call) in [&call, &mint].into_iter().enumerate() {
+			assert!(configs::NoPreSignedForPqOnly::contains(call));
+			assert_ne!(by_bob(call, i as u32).stripped(), DispatchError::from(filtered()).stripped());
+		}
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &k, set_pq_only(true), 0, 0).tx()));
+		for (i, call) in [&call, &mint].into_iter().enumerate() {
+			assert_eq!(
+				by_bob(call, 2 + i as u32).stripped(),
+				DispatchError::from(filtered()).stripped()
+			);
+		}
+		// another signer's are not
+		let mut of_bob = call;
+		if let RuntimeCall::Nfts(pallet_nfts::Call::set_attributes_pre_signed { signer, .. }) =
+			&mut of_bob
+		{
+			*signer = Bob.to_account_id();
+		}
+		assert_ne!(by_bob(&of_bob, 4).stripped(), DispatchError::from(filtered()).stripped());
 	});
 }
