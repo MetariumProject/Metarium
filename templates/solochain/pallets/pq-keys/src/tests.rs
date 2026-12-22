@@ -169,6 +169,18 @@ fn statements_have_the_documented_layout() {
 		rev.extend_from_slice(&7u32.to_le_bytes());
 		rev.extend_from_slice(&ph);
 		assert_eq!(PqKeys::revoke_message(&ALICE(), 7, &ph), rev);
+
+		// the mock's nonce type; a Metarium runtime's is `u32`
+		const NONCE: <Test as frame_system::Config>::Nonce = 9;
+		let mut dis = vec![11 << 2];
+		dis.extend_from_slice(b"dispatch_as");
+		dis.extend_from_slice(GENESIS.as_bytes());
+		dis.extend_from_slice(ALICE().as_ref());
+		dis.extend_from_slice(&7u32.to_le_bytes());
+		dis.extend_from_slice(&NONCE.to_le_bytes());
+		dis.extend_from_slice(&ph);
+		dis.extend_from_slice(&nh);
+		assert_eq!(PqKeys::dispatch_message(&ALICE(), 7, NONCE, &ph, &nh), dis);
 	});
 }
 
@@ -591,5 +603,39 @@ fn an_ed25519_account_binds_with_its_own_key() {
 			MultiSignature::Ed25519(pair.sign(&msg))
 		));
 		assert!(Bindings::<Test>::contains_key(&who));
+	});
+}
+
+// ---- dispatch_as: the call alone. The whole pipeline is tested in the runtime crate. ----
+
+#[test]
+fn dispatch_as_without_the_extensions_word_is_refused() {
+	new_test_ext().execute_with(|| {
+		let k = key(1);
+		do_bind(&ALICE(), &k);
+		let dispatch = |origin: RuntimeOrigin| {
+			PqKeys::dispatch_as(
+				origin,
+				ALICE(),
+				0,
+				Box::new(frame_system::Call::remark_with_event { remark: vec![1] }.into()),
+				pk(&k),
+				owner_sig(&ALICE(), b""),
+				BoundedVec::default(),
+			)
+		};
+		assert_noop!(dispatch(RawOrigin::None.into()), DispatchError::BadOrigin);
+		assert_noop!(dispatch(RawOrigin::Root.into()), DispatchError::BadOrigin);
+		// a signed origin is what `sudo_as` or a multisig gives: not the bound key's word
+		assert_noop!(dispatch(RawOrigin::Signed(ALICE()).into()), Error::<Test>::NotAuthorized);
+		// nor is another account's authorisation
+		Authorized::<Test>::put(BOB());
+		assert_noop!(dispatch(RawOrigin::Signed(ALICE()).into()), Error::<Test>::NotAuthorized);
+		assert_noop!(dispatch(RawOrigin::Signed(BOB()).into()), Error::<Test>::NotAuthorized);
+		// one authorisation, one dispatch
+		Authorized::<Test>::put(ALICE());
+		assert_ok!(dispatch(RawOrigin::Signed(ALICE()).into()));
+		System::assert_last_event(Event::DispatchedAs { who: ALICE(), pk_hash: hash(&k) }.into());
+		assert_noop!(dispatch(RawOrigin::Signed(ALICE()).into()), Error::<Test>::NotAuthorized);
 	});
 }

@@ -7,6 +7,8 @@ pub mod apis;
 #[cfg(feature = "runtime-benchmarks")]
 mod benchmarks;
 pub mod configs;
+#[cfg(test)]
+mod tests;
 
 extern crate alloc;
 use alloc::vec::Vec;
@@ -137,6 +139,9 @@ pub type BlockId = generic::BlockId<Block>;
 /// The `TransactionExtension` to the basic transaction logic.
 pub type TxExtension = (
 	frame_system::AuthorizeCall<Runtime>,
+	// Before everything that reads the signer or must be signed: it sets the signer of a
+	// `PqKeys::dispatch_as` (runtime 110). No bytes of its own, so signed transactions are unchanged.
+	pallet_pq_keys::AuthorizeBoundKey<Runtime>,
 	frame_system::CheckNonZeroSender<Runtime>,
 	frame_system::CheckSpecVersion<Runtime>,
 	frame_system::CheckTxVersion<Runtime>,
@@ -230,7 +235,7 @@ mod runtime {
 	#[runtime::pallet_index(12)]
 	pub type Multisig = pallet_multisig;
 
-	// Quantum-safe keys bound to existing accounts (runtime 109, post-quantum plan Q2.1).
+	// Quantum-safe keys bound to existing accounts (runtime 109), and calls authorised by them (110).
 	#[runtime::pallet_index(13)]
 	pub type PqKeys = pallet_pq_keys;
 }

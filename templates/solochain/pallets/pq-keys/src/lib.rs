@@ -20,8 +20,12 @@
 //! - [`Pallet::set_binding_open`]: governance closes (or re-opens) new bindings. Closing is the
 //!   cutover step for binding; `rotate` and `revoke` keep working because they are PQ-authorised.
 //!
-//! What it does not do yet: authorise a transaction by the bound key (runtime 110,
-//! `dispatch_as` through `frame_system::AuthorizeCall`), or refuse plain sr25519 (`pq_only`).
+//! Since runtime 110 the bound key can also authorise a transaction:
+//! - [`Pallet::dispatch_as`]: dispatch a call as the account, with **both** the account's own
+//!   signature and the bound key's over the same statement. It is sent as a *general* transaction
+//!   and authorised by the [`AuthorizeBoundKey`] transaction extension, which hands a normal signed
+//!   origin to the rest of the pipeline: nonce, era, fee, tip and metadata-hash checks are the
+//!   standard ones. Plain signed transactions are unchanged.
 //!
 //! Root's own reach is a prerequisite, not something this pallet can fix: Root can replace the
 //! runtime or write storage directly. Root's signatories must therefore be quantum-safe (bound, and
@@ -46,20 +50,33 @@
 //! | rotate  | the bound key | `(b"rotate", genesis, who, epoch, old_pk_hash, new_scheme, new_pk_hash)` |
 //! | rotate  | the new key   | the `bind` statement for the new key at the same epoch                |
 //! | revoke  | the bound key | `(b"revoke", genesis, who, epoch, pk_hash)`                           |
+//! | dispatch_as | the bound key **and** the account's key | `(b"dispatch_as", genesis, who, epoch, nonce, pk_hash, payload_hash)` |
 //!
-//! The account's signature on `bind` may be over the statement itself or over it wrapped as
+//! `payload_hash` is `blake2_256` of the bytes a plain signed transaction carrying the inner call
+//! would sign: `call ++ extra ++ additional_signed` (era, nonce, tip, metadata-hash mode; then spec
+//! version, transaction version, genesis hash, era block hash, metadata hash). It is always hashed
+//! here, whatever its length. `nonce` (a little-endian `u32`) is the transaction's own nonce, named
+//! again so that a spent statement can be refused before its signatures are checked.
+//! `dispatch_as` does not move the epoch (the account nonce is its
+//! replay protection), but a statement signed under one epoch dies with it.
+//!
+//! The account's signature on `bind` and `dispatch_as` may be over the statement itself or over it wrapped as
 //! `<Bytes>…</Bytes>` (what browser wallets' `signRaw` produces).
 //!
 //! `b"…"` is a SCALE byte string (compact length prefix), `genesis` is the 32-byte genesis hash,
 //! `who` the 32-byte account, `scheme` one byte ([`PqScheme`]), `epoch` a little-endian `u32`.
-//! [`Pallet::bind_message`], [`Pallet::rotate_message`] and [`Pallet::revoke_message`] build them.
+//! [`Pallet::bind_message`], [`Pallet::rotate_message`], [`Pallet::revoke_message`] and
+//! [`Pallet::dispatch_message`] build them.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
 extern crate alloc;
 
+pub use extension::{AuthorizeBoundKey, INVALID_KEY_MISMATCH, INVALID_NOT_BOUND};
 pub use pallet::*;
 pub use weights::WeightInfo;
+
+mod extension;
 
 #[cfg(test)]
 mod mock;
@@ -122,10 +139,18 @@ pub fn verify_mldsa87(pk: &[u8], message: &[u8], context: &[u8], signature: &[u8
 #[frame_support::pallet]
 pub mod pallet {
 	use super::*;
+	use alloc::boxed::Box;
 	use codec::Encode;
-	use frame_support::{pallet_prelude::*, BoundedVec};
+	use frame_support::{
+		dispatch::{GetDispatchInfo, PostDispatchInfo},
+		pallet_prelude::*,
+		BoundedVec,
+	};
 	use frame_system::pallet_prelude::*;
-	use sp_runtime::traits::{IdentifyAccount, Verify, Zero};
+	use sp_runtime::{
+		traits::{Dispatchable, IdentifyAccount, Verify, Zero},
+		DispatchErrorWithPostInfo,
+	};
 
 	const STORAGE_VERSION: StorageVersion = StorageVersion::new(1);
 
@@ -138,6 +163,11 @@ pub mod pallet {
 		/// The overarching event type.
 		#[allow(deprecated)]
 		type RuntimeEvent: From<Event<Self>> + IsType<<Self as frame_system::Config>::RuntimeEvent>;
+		/// The overarching call type: what `dispatch_as` carries.
+		type RuntimeCall: Parameter
+			+ Dispatchable<RuntimeOrigin = Self::RuntimeOrigin, PostInfo = PostDispatchInfo>
+			+ GetDispatchInfo
+			+ From<frame_system::Call<Self>>;
 		/// Who may open or close new bindings (Root on a Metarium chain).
 		type AdminOrigin: EnsureOrigin<Self::RuntimeOrigin>;
 		/// The signature an account's own key makes (the runtime's `MultiSignature`). `bind` needs
@@ -212,6 +242,13 @@ pub mod pallet {
 	#[pallet::storage]
 	pub type BindingOpen<T: Config> = StorageValue<_, bool, ValueQuery, DefaultBindingOpen>;
 
+	/// The account whose bound key authorised the transaction now being applied. Set by
+	/// [`AuthorizeBoundKey`] just before the call, taken by `dispatch_as`, cleared after it: never
+	/// present between transactions (one refused after it was set is rolled back whole).
+	#[pallet::storage]
+	#[pallet::whitelist_storage]
+	pub type Authorized<T: Config> = StorageValue<_, T::AccountId, OptionQuery>;
+
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
 	pub enum Event<T: Config> {
@@ -223,6 +260,8 @@ pub mod pallet {
 		Revoked { who: T::AccountId, pk_hash: [u8; 32], epoch: u32 },
 		/// New bindings were opened or closed.
 		BindingOpenSet { open: bool },
+		/// A call authorised by an account's bound key was dispatched as that account and succeeded.
+		DispatchedAs { who: T::AccountId, pk_hash: [u8; 32] },
 	}
 
 	#[pallet::error]
@@ -247,6 +286,9 @@ pub mod pallet {
 		EpochOverflow,
 		/// The account's own key did not sign the bind statement.
 		BadOwnerSignature,
+		/// `dispatch_as` was reached without the bound key's authorisation: inside another call, or
+		/// in a plain signed transaction.
+		NotAuthorized,
 	}
 
 	#[pallet::call]
@@ -362,6 +404,61 @@ pub mod pallet {
 			Self::deposit_event(Event::BindingOpenSet { open });
 			Ok(())
 		}
+
+		/// Dispatch `call` as `account`, authorised by the account's own key **and** its bound key.
+		///
+		/// Only valid as the outermost call of a general transaction. `owner_signature` and
+		/// `signature` are checked by [`AuthorizeBoundKey`], not here: both are over
+		/// [`Pallet::dispatch_message`]. The account pays the usual fee and uses its usual nonce,
+		/// which `nonce` repeats: it lets a spent statement be refused before its signatures.
+		/// The outcome is the inner call's: its error, its actual weight, whether it pays.
+		#[pallet::call_index(4)]
+		#[pallet::weight({
+			let info = call.get_dispatch_info();
+			(T::WeightInfo::dispatch_as().saturating_add(info.call_weight), info.class, info.pays_fee)
+		})]
+		pub fn dispatch_as(
+			origin: OriginFor<T>,
+			account: T::AccountId,
+			nonce: T::Nonce,
+			call: Box<<T as Config>::RuntimeCall>,
+			pk: PublicKeyOf,
+			owner_signature: T::OwnerSignature,
+			signature: SignatureOf,
+		) -> DispatchResultWithPostInfo {
+			let _ = (nonce, pk, owner_signature, signature);
+			let who = ensure_signed(origin.clone())?;
+			// Taken, not read: one authorisation, one dispatch, and none left for a nested one.
+			ensure!(
+				who == account && Authorized::<T>::take().as_ref() == Some(&who),
+				Error::<T>::NotAuthorized
+			);
+			// Read before the call, which may itself rotate or revoke the key.
+			let pk_hash = Bindings::<T>::get(&who).ok_or(Error::<T>::NotBound)?.pk_hash;
+
+			let info = call.get_dispatch_info();
+			// The origin keeps its filters: `call` is held to what the account could call directly.
+			let result = call.dispatch(origin);
+			let actual_weight = |post: &PostDispatchInfo| {
+				Some(T::WeightInfo::dispatch_as().saturating_add(post.calc_actual_weight(&info)))
+			};
+			match result {
+				Ok(post) => {
+					Self::deposit_event(Event::DispatchedAs { who, pk_hash });
+					Ok(PostDispatchInfo {
+						actual_weight: actual_weight(&post),
+						pays_fee: post.pays_fee,
+					})
+				},
+				Err(e) => Err(DispatchErrorWithPostInfo {
+					post_info: PostDispatchInfo {
+						actual_weight: actual_weight(&e.post_info),
+						pays_fee: e.post_info.pays_fee,
+					},
+					error: e.error,
+				}),
+			}
+		}
 	}
 
 	impl<T: Config> Pallet<T> {
@@ -411,6 +508,19 @@ pub mod pallet {
 			pk_hash: &[u8; 32],
 		) -> alloc::vec::Vec<u8> {
 			(&b"revoke"[..], Self::genesis_hash(), who, epoch, pk_hash).encode()
+		}
+
+		/// The statement both keys sign to dispatch a call. `payload_hash` is `blake2_256` of what
+		/// a plain signed transaction carrying the inner call would sign.
+		pub fn dispatch_message(
+			who: &T::AccountId,
+			epoch: u32,
+			nonce: T::Nonce,
+			pk_hash: &[u8; 32],
+			payload_hash: &[u8; 32],
+		) -> alloc::vec::Vec<u8> {
+			(&b"dispatch_as"[..], Self::genesis_hash(), who, epoch, nonce, pk_hash, payload_hash)
+				.encode()
 		}
 	}
 }

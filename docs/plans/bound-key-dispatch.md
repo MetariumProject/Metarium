@@ -1,0 +1,113 @@
+# Calls authorised by a bound key (runtime 110)
+
+**Status:** `dispatch_as` is built in `templates/solochain/pallets/pq-keys` and wired into the
+solochain runtime; spec 110 in `chains/metarium.toml`. `pq_only` (decision 8) is **planned** separately and not
+in this code. Nothing is on a live chain until that chain's own upgrade, on its operator's word.
+
+Runtime 109 lets an account bind an ML-DSA-87 key to its address ([pq-keys.md](pq-keys.md)). Runtime
+110 lets the account use that key: a transaction carries the account's own signature **and** the
+bound key's. Plain signed transactions are unchanged.
+
+## How it works
+
+`PqKeys::dispatch_as(account, nonce, call, pk, owner_signature, signature)`, call index 13.4, sent as a
+**general** transaction (extrinsic format 5, no signature envelope). A transaction extension,
+`AuthorizeBoundKey`, checks both signatures and then sets the origin to `Signed(account)`. Everything
+after it in the pipeline sees an ordinary signed transaction. `dispatch_as` dispatches `call` with that
+origin and returns `call`'s own result.
+
+Both keys sign the same statement (ML-DSA with context `metarium/pq-keys/v1`):
+
+```text
+payload_hash = blake2_256( call ++ extra ++ additional_signed )
+statement    = SCALE( b"dispatch_as", genesis, account, epoch, nonce, blake2_256(pk), payload_hash )
+
+extra             = era ++ compact(nonce) ++ compact(tip) ++ metadata_mode
+additional_signed = spec_version ++ tx_version ++ genesis ++ era_block_hash ++ option(metadata_hash)
+```
+
+`nonce` is the transaction's nonce, stated twice (decision 4). `payload_hash` covers exactly the bytes a plain signed transaction with that inner call would sign, so a
+client reuses the encoder it has. It is always hashed, whatever its length. The transaction is:
+
+```text
+compact(len) ++ 0x45 ++ 0x00 ++ extra ++ 13 ++ 04 ++ account ++ u32(nonce) ++ call ++ vec(pk) ++ owner_signature ++ vec(signature)
+```
+
+(`0x45`: general, format 5. `0x00`: extension version. `owner_signature` is a `MultiSignature`, over the
+statement or over `<Bytes>statement</Bytes>`.)
+
+## Decisions
+
+Each has a recommendation, and that is what is built.
+
+**1. A transaction extension of our own, not `#[pallet::authorize]`.** The first sketch used
+`frame_system::AuthorizeCall`. It only has a *validate* step and hands on an `Authorized` origin with no
+signer, so `CheckNonce` and `ChargeTransactionPayment` skip the transaction. The pallet would then have to
+repeat the nonce, era, version, metadata-hash, fee and tip logic inside the call, where an error rolls all
+of it back, the nonce included. `AuthorizeBoundKey` runs in the same place with a *prepare* step and a
+signer, so the standard extensions do all of that. `pq_only` needs an extension in any case, because
+`AuthorizeCall` does not act on transactions that are already signed.
+It encodes to zero bytes, in the transaction and in the signed payload, so existing signers
+produce the same bytes as before and `transaction_version` stays 1.
+
+**2. The public key travels in each call.** The chain keeps only its hash, as in 109. This needs no
+migration, no deposit and no extra step for accounts already bound. The cost is 2,592 bytes per call:
+about 7.4 KB in all, against about 4.8 KB with a stored key. A block's limit is the verification weight, not
+the bytes. A stored-key variant can be added later as another call.
+
+**3. Weight and priority.** The verification is charged as the extension's weight, on `dispatch_as` only:
+one owner check, one ML-DSA check, and hashing per payload byte. `CheckWeight` counts it and the fee
+includes it. Priority is the usual one: the tip, scaled by weight and length. The bound key earns none.
+
+**4. Validation before payment.** The pool validates before anyone has paid, so the checks run cheapest
+first: the nonce, the key's hash, the account's own signature (a host function), and ML-DSA only after
+all three pass. The nonce is therefore an argument of the call too, because an extension cannot read
+another's data: a statement that was already used is refused on one storage read. `CheckNonce` alone
+decides which nonce is right; clients set both to the same value. The cost
+of one check is to be measured on reference hardware.
+
+**5. Nonce, replay and pool tag: the account's own.** `CheckNonce` applies as for any signed
+transaction, with the same `(account, nonce)` tag, so a plain and a hybrid transaction with one nonce are
+alternatives and only one can be included. The nonce is spent in *prepare*, so a failing call cannot be
+replayed. `dispatch_as` does not move the binding's epoch, but the statement names it: `rotate` and
+`revoke` invalidate anything signed before them. Genesis, spec version and era are covered, as in a plain
+transaction. The extension version byte is not signed, so any value but 0 is refused. As for plain
+transactions, an account that is emptied and removed starts again at nonce 0, and an immortal transaction
+from before could then be sent again: clients should use a mortal era.
+
+**6. Fees.** The account pays the standard fee (length, weight, tip). `call`'s class, actual weight and
+`Pays` pass through, so `sudo` stays free through `dispatch_as`.
+
+**7. Only as the outermost call.** `AuthorizeBoundKey` records the authorised account, `dispatch_as`
+takes the record, and it is cleared after the transaction. Reached any other way (inside `sudo_as`, a
+multisig, another `dispatch_as`), it fails with `NotAuthorized`. A `DispatchedAs` event therefore
+means that both keys signed (only Root, by writing storage, could make one otherwise). In a plain signed transaction it is refused by the pool.
+
+**8. `pq_only`.** A per-account setting to require both signatures is planned as a separate change.
+
+**9. A lost bound key.** There is no recovery call, for anyone. The account's own
+key still signs everything, but the binding stays, since `rotate` and `revoke` need the lost key.
+Back the key up and test the backup.
+
+**10. Rollback.** A runtime upgrade is undone only by another one: 109's code with a higher
+`spec_version`. All storage added here is additive and 109's code ignores it. After such a step
+`dispatch_as` no longer exists and plain signing goes on as before.
+
+## Not covered
+
+- **Weights are provisional** until `frame-omni-bencher` runs on reference hardware. On an Apple laptop the
+  whole signature check took about 1.5 ms in Wasm, against 10.5 ms charged.
+- **Ledger** devices are untested. The owner's signature here is over a message, not a transaction.
+- **Wallets** need support for format 5 general transactions and ML-DSA.
+- Refusing plain signatures for every account, and consensus keys: see [pq-keys.md](pq-keys.md).
+
+## Clients
+
+1. Encode the inner call.
+2. Build `extra` and `additional_signed` as for a plain transaction. Read the nonce with
+   `system_accountNextIndex`.
+3. Use a mortal era. Read `PqKeys.Epochs[account]` and check `PqKeys.Bindings[account].pk_hash`.
+4. Sign the statement with both keys, assemble, and send with `author_submitExtrinsic`.
+
+Pool refusals: `Stale` a used nonce; `Custom(110)` no bound key; `Custom(111)` not the bound key; `BadProof` either signature;
+`BadSigner` a `dispatch_as` in a plain signed transaction.

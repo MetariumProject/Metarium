@@ -3,11 +3,19 @@
 #![cfg(feature = "runtime-benchmarks")]
 
 use super::*;
-use crate::{BenchmarkHelper as _, Pallet as PqKeys};
+use crate::Pallet as PqKeys;
 use alloc::vec::Vec;
 use frame_benchmarking::v2::*;
-use frame_support::{traits::EnsureOrigin, BoundedVec};
-use frame_system::RawOrigin;
+use alloc::{boxed::Box, vec};
+use codec::Encode;
+use frame_support::{
+	dispatch::{DispatchInfo, GetDispatchInfo},
+	pallet_prelude::TransactionSource,
+	traits::{EnsureOrigin, IsSubType},
+	BoundedVec,
+};
+use frame_system::{Call as SystemCall, RawOrigin};
+use sp_runtime::traits::{Dispatchable, TransactionExtension, TxBaseImplication};
 use ml_dsa::{Keypair as _, MlDsa87, Seed, SigningKey};
 
 fn key(n: u8) -> SigningKey<MlDsa87> {
@@ -39,7 +47,33 @@ fn bound<T: Config>(who: &T::AccountId, sk: &SigningKey<MlDsa87>) {
 		.expect("setup bind");
 }
 
-#[benchmarks]
+/// A `dispatch_as` of a `remark` of `l` bytes, whose owner signature is over the `<Bytes>` form
+/// (the worst case: the as-is form is tried first). Signed for a pipeline with no other extension.
+fn dispatch_as_call<T: Config>(who: &T::AccountId, sk: &SigningKey<MlDsa87>, l: u32) -> Call<T> {
+	let inner: Box<<T as Config>::RuntimeCall> =
+		Box::new(SystemCall::<T>::remark { remark: vec![0u8; l as usize] }.into());
+	let payload_hash = inner.using_encoded(sp_io::hashing::blake2_256);
+	let nonce = frame_system::Pallet::<T>::account_nonce(who);
+	let msg =
+		PqKeys::<T>::dispatch_message(who, Epochs::<T>::get(who), nonce, &hash(sk), &payload_hash);
+	let mut wrapped = b"<Bytes>".to_vec();
+	wrapped.extend_from_slice(&msg);
+	wrapped.extend_from_slice(b"</Bytes>");
+	Call::dispatch_as {
+		account: who.clone(),
+		nonce,
+		call: inner,
+		pk: pk(sk),
+		owner_signature: T::BenchmarkHelper::sign(who, &wrapped),
+		signature: sign(sk, &msg),
+	}
+}
+
+#[benchmarks(where
+	T: Send + Sync,
+	<T as frame_system::Config>::RuntimeCall:
+		Dispatchable<Info = DispatchInfo> + GetDispatchInfo + IsSubType<Call<T>> + From<Call<T>>,
+)]
 mod benchmarks {
 	use super::*;
 
@@ -96,6 +130,51 @@ mod benchmarks {
 		_(origin as T::RuntimeOrigin, false);
 		assert!(!BindingOpen::<T>::get());
 		Ok(())
+	}
+
+	/// The call's own overhead: its inner call is an empty `remark`.
+	#[benchmark]
+	fn dispatch_as() {
+		let who = T::BenchmarkHelper::owner();
+		let k = key(1);
+		bound::<T>(&who, &k);
+		let call = dispatch_as_call::<T>(&who, &k, 0);
+		Authorized::<T>::put(&who);
+		#[block]
+		{
+			use frame_support::traits::UnfilteredDispatchable;
+			call.dispatch_bypass_filter(RawOrigin::Signed(who.clone()).into())
+				.expect("an authorised dispatch");
+		}
+		assert!(!Authorized::<T>::exists());
+	}
+
+	/// The extension's whole `validate` and `prepare`: both signatures, over an `l`-byte payload.
+	#[benchmark]
+	fn authorize_bound_key(l: Linear<0, { 1024 * 1024 }>) {
+		let who = T::BenchmarkHelper::owner();
+		let k = key(1);
+		bound::<T>(&who, &k);
+		let call: <T as frame_system::Config>::RuntimeCall =
+			dispatch_as_call::<T>(&who, &k, l).into();
+		let info = call.get_dispatch_info();
+		let ext = AuthorizeBoundKey::<T>::new();
+		#[block]
+		{
+			let (_, val, origin) = ext
+				.validate(
+					RawOrigin::None.into(),
+					&call,
+					&info,
+					0,
+					(),
+					&TxBaseImplication((crate::extension::EXTENSION_VERSION, &call)),
+					TransactionSource::External,
+				)
+				.expect("both signatures are good");
+			ext.prepare(val, &origin, &call, &info, 0).expect("prepared");
+		}
+		assert_eq!(Authorized::<T>::get(), Some(who));
 	}
 
 	impl_benchmark_test_suite!(PqKeys, crate::mock::new_test_ext(), crate::mock::Test);

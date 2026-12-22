@@ -54,20 +54,14 @@ because an attacker could bind their own. Binding is the step with a deadline.
 
 - **Root must be quantum-safe before the day.** Root can still replace the runtime (`set_code`)
   or write storage directly (`system.set_storage`, `kill_prefix`), so a forged Root could undo any
-  binding. Sudo's signatories bind first and become `pq_only` (runtime 110) well before cutover.
+  binding. Sudo's signatories bind first and sign with their bound keys (runtime 110) well before cutover.
 - **Multisig governance** stays k-of-n only if each member binds; the multisig account itself
   cannot bind.
 
 ## What it does not do yet
 
-- **Runtime 110:** `dispatch_as(account, call, …)` authorised by the bound key through
-  `frame_system::AuthorizeCall` (in the extension pipeline today, but no pallet implements
-  `#[pallet::authorize]`), plus a `pq_only` flag that refuses an account's plain sr25519 extrinsics.
-- **Open for 110:** only `blake2_256(pk)` is stored, so every `dispatch_as` would carry the
-  2.6 KB key as well as a 4.6 KB signature (about 7.2 KB per call). Storing the key (2.6 KB per
-  account, with a deposit) would halve that. `AuthorizeCall` runs during unpaid pool
-  validation, so the ML-DSA verify there needs its own weight and priority policy. `dispatch_as`
-  needs its own nonce and its own tag (e.g. `b"call"`); it must not reuse `Epochs`.
+- **Authorise transactions:** runtime 110 adds `dispatch_as`; a per-account `pq_only` flag is planned. The points this
+  page left open for it are settled in [bound-key-dispatch.md](bound-key-dispatch.md).
 - **Cutover:** refuse sr25519 everywhere, close binding, freeze unbound accounts, and turn off
   `pallet-nfts` pre-signed mints (or move them to the hybrid scheme).
 - **Consensus** (Aura sr25519, GRANDPA ed25519) and libp2p identities wait for polkadot-sdk.

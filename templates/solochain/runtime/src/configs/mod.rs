@@ -297,6 +297,7 @@ impl pallet_multisig::Config for Runtime {
 /// quantum-safe one).
 impl pallet_pq_keys::Config for Runtime {
 	type RuntimeEvent = RuntimeEvent;
+	type RuntimeCall = RuntimeCall;
 	type AdminOrigin = EnsureRoot<AccountId>;
 	// `bind` needs the account's own signature too, so Root's `sudo_as` cannot bind for anyone.
 	type OwnerSignature = Signature;

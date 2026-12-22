@@ -29,6 +29,7 @@ impl frame_system::Config for Test {
 
 impl pallet_pq_keys::Config for Test {
 	type RuntimeEvent = RuntimeEvent;
+	type RuntimeCall = RuntimeCall;
 	type AdminOrigin = EnsureRoot<AccountId32>;
 	type OwnerSignature = MultiSignature;
 	type WeightInfo = ();
