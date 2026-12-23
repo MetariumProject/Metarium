@@ -991,7 +991,8 @@ fn a_signer_set_by_a_later_extension_does_not_get_past_pq_only() {
 /// Every call of the runtime. **Adding one here is a decision about `pq_only` accounts:** can it act
 /// for an account other than the one that sent the transaction (a proxy, a relayed or pre-signed
 /// call, a call with `#[pallet::authorize]`)? If so it must refuse a `pq_only` one, or be filtered in
-/// `NoPreSignedForPqOnly`, before it goes on this list.
+/// `NoPreSignedForPqOnly`, before it goes on this list. (Run with `-p` for this package: another crate
+/// that turns on `frame-system/experimental` adds a call to the list.)
 #[test]
 fn every_call_was_reviewed_for_pq_only() {
 	use frame_support::traits::GetCallMetadata;

@@ -98,7 +98,9 @@ transaction it is refused by the pool.
 - **Nested calls** are held to the outer transaction's rule.
 - **Pre-signed NFT calls** carry a signature that is not a transaction's, so a call filter refuses
   them when the signer is `pq_only`. Root's calls are not filtered.
-- **Earlier acts stand:** a multisig approval given before the flag was set still counts.
+- **Earlier acts stand:** what the account agreed to before the flag was set still counts: a multisig approval,
+  and for NFTs an approved delegate, an attribute approval, a price, a swap or a team role. Others can act on
+  those with plain signatures, so clear the ones not wanted when setting the flag.
 - **`revoke`** is refused while the flag is on, since it would leave the account with no way to sign.
   `rotate` works.
 
@@ -116,8 +118,8 @@ point. A `bind` made under 110 starts with the flag off.
 
 - an extension placed before `AuthorizeBoundKey` carries no data (it would not be signed), and one that reads
   the signer comes after it;
-- an extension that sets a signer comes before it. Blocks refuse a `pq_only` account signed for by a later one
-  in any case; the pool would not;
+- an extension that sets a signer comes before it. If a later one sets a
+  system signer, blocks still refuse a `pq_only` account, but the pool would not;
 - every call of the runtime is on a reviewed list. A new one that acts for an account other than its caller
   (a proxy, a relayed or pre-signed call) needs a rule for `pq_only` accounts first;
 - pallet indices 16, 24, 44 and 60 stay unused: a short plain transaction for one of them would begin like a

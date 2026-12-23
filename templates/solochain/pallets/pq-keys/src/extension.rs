@@ -174,8 +174,8 @@ where
 		_len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
 		// This is the origin the call will get, after every extension. An extension added after this
-		// one might have set a signer that `validate` never saw; no `pq_only` account gets through
-		// that way. (The flag was read in `validate`, so this read is not charged again.)
+		// one might have set a system signer that `validate` never saw: not for a `pq_only` account.
+		// (`check_pq_only` already charges for this read.)
 		if origin
 			.as_system_origin_signer()
 			.is_some_and(|who| val.as_ref() != Some(who) && Pallet::<T>::is_pq_only(who))
