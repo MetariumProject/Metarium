@@ -60,8 +60,8 @@ one owner check, one ML-DSA check, and hashing per payload byte. `CheckWeight` c
 includes it. Priority is the usual one: the tip, scaled by weight and length. The bound key earns none.
 
 **4. Validation before payment.** The pool validates before anyone has paid, so the checks run cheapest
-first: the nonce, the key's hash, the account's own signature (a host function), and ML-DSA only after
-all three pass. The nonce is therefore an argument of the call too, because an extension cannot read
+first: that the account exists, the nonce, the key's hash, the account's own signature (a host function),
+and ML-DSA only after all of them pass. The nonce is therefore an argument of the call too, because an extension cannot read
 another's data: a statement that was already used is refused on one storage read. `CheckNonce` alone
 decides which nonce is right; clients set both to the same value. The cost
 of one check is to be measured on reference hardware.
@@ -93,6 +93,13 @@ Back the key up and test the backup.
 `spec_version`. All storage added here is additive and 109's code ignores it. After such a step
 `dispatch_as` no longer exists and plain signing goes on as before.
 
+**11. What later changes must keep.** The runtime's tests pin these, so breaking one is a decision:
+
+- an extension placed before `AuthorizeBoundKey` carries no data (it would not be signed), and one that reads
+  the signer comes after it;
+- pallet indices 16, 24, 44 and 60 stay unused: a short plain transaction for one of them would begin like a
+  statement signed for this pallet.
+
 ## Not covered
 
 - **Weights are provisional** until `frame-omni-bencher` runs on reference hardware. On an Apple laptop the
@@ -109,5 +116,5 @@ Back the key up and test the backup.
 3. Use a mortal era. Read `PqKeys.Epochs[account]` and check `PqKeys.Bindings[account].pk_hash`.
 4. Sign the statement with both keys, assemble, and send with `author_submitExtrinsic`.
 
-Pool refusals: `Stale` a used nonce; `Custom(110)` no bound key; `Custom(111)` not the bound key; `BadProof` either signature;
+Pool refusals: `Payment` the account does not exist (or cannot pay); `Stale` a used nonce; `Custom(110)` no bound key; `Custom(111)` not the bound key; `BadProof` either signature;
 `BadSigner` a `dispatch_as` in a plain signed transaction.

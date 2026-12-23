@@ -308,6 +308,25 @@ fn a_spent_statement_is_refused_before_its_signatures_are_checked() {
 }
 
 #[test]
+fn an_emptied_account_is_refused_before_its_signatures_are_checked() {
+	new_test_ext().execute_with(|| {
+		let (bob, k) = (Bob.to_account_id(), key(1));
+		bind(&Bob.pair(), &k);
+		assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), bob.clone().into(), 0));
+		// removed, and its binding stays
+		assert!(!System::account_exists(&bob) && Bindings::<Runtime>::contains_key(&bob));
+		let mut tx = Hybrid::new(&Bob.pair(), &k, remark(1), 0, 0);
+		assert_eq!(invalid(tx.clone().tx()), InvalidTransaction::Payment);
+		// `Payment`, not `BadProof`: neither signature was looked at
+		tx.signature[0] ^= 1;
+		assert_eq!(invalid(tx.clone().tx()), InvalidTransaction::Payment);
+		// funded again, it works again
+		assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), bob.into(), UNIT));
+		assert_ok!(apply(Hybrid::new(&Bob.pair(), &k, remark(1), 0, 0).tx()));
+	});
+}
+
+#[test]
 fn a_transaction_refused_in_prepare_leaves_no_authorisation() {
 	new_test_ext().execute_with(|| {
 		let k = key(1);
@@ -499,6 +518,13 @@ fn every_signed_part_is_covered_by_both_signatures() {
 			Custom(pallet_pq_keys::INVALID_KEY_MISMATCH)
 		);
 		assert_eq!(bad(&|t| t.pk = vec![]), Custom(pallet_pq_keys::INVALID_KEY_MISMATCH));
+		// Charlie does not exist yet, then does
+		assert_eq!(bad(&|t| t.account = Charlie.to_account_id()), InvalidTransaction::Payment);
+		assert_ok!(Balances::force_set_balance(
+			RuntimeOrigin::root(),
+			Charlie.to_account_id().into(),
+			UNIT
+		));
 		assert_eq!(
 			bad(&|t| t.account = Charlie.to_account_id()),
 			Custom(pallet_pq_keys::INVALID_NOT_BOUND)
@@ -652,5 +678,57 @@ fn sudo_works_through_the_bound_key_and_stays_free() {
 		assert!(!pallet_pq_keys::BindingOpen::<Runtime>::get());
 		// `sudo` refunds its fee; the wrapper passes that on
 		assert_eq!(free(&alice), before);
+	});
+}
+
+// ---- what a later change must not break by accident ----
+
+/// Before changing this list, check the rules `AuthorizeBoundKey` depends on:
+/// - an extension before it must encode to nothing (its data would not be signed);
+/// - every extension that reads the signer, or whose data must be signed, comes after it.
+#[test]
+fn the_transaction_extensions_are_in_a_reviewed_order() {
+	let order: Vec<_> = <TxExtension as TransactionExtension<RuntimeCall>>::metadata()
+		.into_iter()
+		.map(|e| e.identifier)
+		.collect();
+	assert_eq!(
+		order,
+		[
+			"AuthorizeCall",
+			"AuthorizeBoundKey",
+			"CheckNonZeroSender",
+			"CheckSpecVersion",
+			"CheckTxVersion",
+			"CheckGenesis",
+			"CheckMortality",
+			"CheckNonce",
+			"CheckWeight",
+			"ChargeTransactionPayment",
+			"CheckMetadataHash",
+			"WeightReclaim",
+		]
+	);
+	assert!(frame_system::AuthorizeCall::<Runtime>::new().encode().is_empty());
+}
+
+/// A short plain transaction is signed as is, and starts with its pallet's index. No pallet may have
+/// an index that one of this pallet's statements starts with, so that neither can be read as the other.
+#[test]
+fn no_pallet_index_starts_like_a_signed_statement() {
+	use frame_support::traits::PalletsInfoAccess;
+	new_test_ext().execute_with(|| {
+		let (who, h) = (Alice.to_account_id(), [0; 32]);
+		let reserved = [
+			PqKeys::bind_message(&who, PqScheme::MlDsa87, 0, &h)[0],
+			PqKeys::rotate_message(&who, 0, &h, PqScheme::MlDsa87, &h)[0],
+			PqKeys::revoke_message(&who, 0, &h)[0],
+			PqKeys::dispatch_message(&who, 0, 0, &h, &h)[0],
+			b"<Bytes>"[0],
+		];
+		assert_eq!(reserved, [16, 24, 24, 44, 60]);
+		for pallet in AllPalletsWithSystem::infos() {
+			assert!(!reserved.contains(&(pallet.index as u8)), "{} needs another index", pallet.name);
+		}
 	});
 }
