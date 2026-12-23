@@ -45,7 +45,7 @@ type CallOf<T> = <T as frame_system::Config>::RuntimeCall;
 /// The checks run cheapest first, because the pool runs them before anyone has paid: that the
 /// account exists, the nonce, the
 /// key's hash, then the account's own signature, and ML-DSA only when all of those passed. The
-/// nonce comes first, so a spent statement is refused before any signature check. It is only a
+/// account and its nonce come first (one read), so a spent statement is refused before any signature check. It is only a
 /// filter: `CheckNonce` alone decides whether the transaction's nonce is the right one.
 #[derive(
 	Encode,
