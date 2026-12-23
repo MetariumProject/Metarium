@@ -17,9 +17,16 @@ frame_support::construct_runtime!(
 	}
 );
 
+frame_support::parameter_types! {
+	/// Prices that show up as digits: a weight's last three digits are its writes, then its reads.
+	pub const CountedDbWeight: frame_support::weights::RuntimeDbWeight =
+		frame_support::weights::RuntimeDbWeight { read: 1, write: 100 };
+}
+
 #[derive_impl(frame_system::config_preludes::TestDefaultConfig)]
 impl frame_system::Config for Test {
 	type BaseCallFilter = Everything;
+	type DbWeight = CountedDbWeight;
 	type Hash = H256;
 	type Hashing = BlakeTwo256;
 	type AccountId = AccountId32;

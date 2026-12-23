@@ -49,11 +49,14 @@ fn bound<T: Config>(who: &T::AccountId, sk: &SigningKey<MlDsa87>) {
 		.expect("setup bind");
 }
 
-/// A `dispatch_as` of a `remark` of `l` bytes, whose owner signature is over the `<Bytes>` form
-/// (the worst case: the as-is form is tried first). Signed for a pipeline with no other extension.
-fn dispatch_as_call<T: Config>(who: &T::AccountId, sk: &SigningKey<MlDsa87>, l: u32) -> Call<T> {
-	let inner: Box<<T as Config>::RuntimeCall> =
-		Box::new(SystemCall::<T>::remark { remark: vec![0u8; l as usize] }.into());
+/// A `dispatch_as` of `inner`, whose owner signature is over the `<Bytes>` form (the worst case: the
+/// as-is form is tried first). Signed for a pipeline with no other extension.
+fn dispatch_as_call<T: Config>(
+	who: &T::AccountId,
+	sk: &SigningKey<MlDsa87>,
+	inner: SystemCall<T>,
+) -> Call<T> {
+	let inner: Box<<T as Config>::RuntimeCall> = Box::new(inner.into());
 	let payload_hash = inner.using_encoded(sp_io::hashing::blake2_256);
 	let nonce = frame_system::Pallet::<T>::account_nonce(who);
 	let msg =
@@ -141,7 +144,7 @@ mod benchmarks {
 		let who = T::BenchmarkHelper::owner();
 		let k = key(1);
 		bound::<T>(&who, &k);
-		let call = dispatch_as_call::<T>(&who, &k, 0);
+		let call = dispatch_as_call::<T>(&who, &k, SystemCall::remark { remark: vec![] });
 		Authorized::<T>::put(&who);
 		#[block]
 		{
@@ -152,20 +155,23 @@ mod benchmarks {
 		assert!(!Authorized::<T>::exists());
 	}
 
-	/// The extension's whole `validate` and `prepare`: both signatures, over an `l`-byte payload.
+	/// The extension's whole `weight`, `validate` and `prepare`: both signatures, over an `l`-byte payload.
 	#[benchmark]
 	fn authorize_bound_key(l: Linear<0, { 1024 * 1024 }>) {
 		let who = T::BenchmarkHelper::owner();
 		let k = key(1);
 		bound::<T>(&who, &k);
+		// `l` one-byte items: each is encoded and measured on its own, which costs more than one piece
+		let inner = SystemCall::kill_storage { keys: vec![vec![]; l as usize] };
 		let call: <T as frame_system::Config>::RuntimeCall =
-			dispatch_as_call::<T>(&who, &k, l).into();
+			dispatch_as_call::<T>(&who, &k, inner).into();
 		let info = call.get_dispatch_info();
 		// the extension refuses an account that does not exist before it checks any signature
 		frame_system::Pallet::<T>::inc_providers(&who);
 		let ext = AuthorizeBoundKey::<T>::new();
 		#[block]
 		{
+			let _ = ext.weight(&call);
 			let (_, val, origin) = ext
 				.validate(
 					RawOrigin::None.into(),
@@ -192,26 +198,30 @@ mod benchmarks {
 		assert!(PqKeys::<T>::is_pq_only(&who));
 	}
 
-	/// What every other transaction pays: the `pq_only` read of its signer.
+	/// What every other transaction pays: `validate` and `prepare` each look at its signer. The worst
+	/// case that passes is a flag with no key bound, where each looks twice.
 	#[benchmark]
 	fn check_pq_only() {
 		let who = T::BenchmarkHelper::owner();
+		PqOnly::<T>::insert(&who, ());
 		let call: <T as frame_system::Config>::RuntimeCall =
 			SystemCall::<T>::remark { remark: vec![] }.into();
 		let info = call.get_dispatch_info();
 		let ext = AuthorizeBoundKey::<T>::new();
 		#[block]
 		{
-			ext.validate(
-				RawOrigin::Signed(who).into(),
-				&call,
-				&info,
-				0,
-				(),
-				&TxBaseImplication(()),
-				TransactionSource::External,
-			)
-			.expect("not pq_only");
+			let (_, val, origin) = ext
+				.validate(
+					RawOrigin::Signed(who).into(),
+					&call,
+					&info,
+					0,
+					(),
+					&TxBaseImplication(()),
+					TransactionSource::External,
+				)
+				.expect("not pq_only");
+			ext.prepare(val, &origin, &call, &info, 0).expect("prepared");
 		}
 	}
 

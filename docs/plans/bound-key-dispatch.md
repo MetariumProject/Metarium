@@ -127,8 +127,11 @@ point. A `bind` made under 110 starts with the flag off.
 
 ## Not covered
 
-- **Weights are provisional** until `frame-omni-bencher` runs on reference hardware. On an Apple laptop the
-  whole signature check took about 1.5 ms in Wasm, against 10.5 ms charged.
+- **Slower machines.** The signature check on a small call took about 3 ms in Wasm, in the slowest run on six
+  4-vCPU cloud machines (2.2 GHz), and 5.7 ms is charged. Machines of the same type differed by about 30%.
+  Validators on slower machines should measure again. On three of these machines `pallet_balances` took 2 to 4 times
+  its published weights, which this runtime uses unchanged; the published figures come from a faster machine and a
+  different build.
 - **Ledger** devices are untested. The owner's signature here is over a message, not a transaction.
 - **Wallets** need support for format 5 general transactions and ML-DSA.
 - Refusing plain signatures for every account, and consensus keys: see [pq-keys.md](pq-keys.md).

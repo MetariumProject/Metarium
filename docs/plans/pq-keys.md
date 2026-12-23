@@ -45,8 +45,9 @@ because an attacker could bind their own. Binding is the step with a deadline.
 - **Cross-checked** against the shared vectors from mnem-archivist (pyca `cryptography`):
   `src/test-vectors/pq-identity-v1.json`. Keygen from the seed, every signature, and every must-fail
   case agree.
-- **Weights are provisional** (10 ms per verify), set high on purpose until `frame-omni-bencher` runs
-  on reference hardware. A call is ~7.2 KB (2,592-byte key + 4,627-byte signature).
+- **Weights are measured** (`src/weights.rs`): 5.2 ms is charged per ML-DSA verification, at least the
+  slowest run on six 4-vCPU cloud machines plus 50%. Runtime 109 charges a provisional 10 ms. A call is
+  ~7.2 KB (2,592-byte key + 4,627-byte signature).
 - **Storage** is additive (two maps and a value), so an upgrade needs no migration. `BindingOpen`
   reads as open on an upgraded chain.
 
