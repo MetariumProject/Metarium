@@ -32,9 +32,13 @@ impl_name    = "metarium"
 #        key to its SAME address, with a proof of possession; rotate/revoke need the bound key;
 #        Root can only open/close new bindings. Additive storage, no migration. Calls 13.0 bind,
 #        13.1 rotate, 13.2 revoke, 13.3 set_binding_open.
+#   110: calls authorised by a bound key — new call 13.4 dispatch_as: a general transaction signed by
+#        the account's own key AND its bound key, with the account's usual nonce and fee. New
+#        transaction extension AuthorizeBoundKey (no bytes: plain signed transactions keep their
+#        encoding, transaction_version stays 1). Additive storage, no migration.
 #   (since: MaxCommitSize 1 GiB → 1 TiB; Ledger-ready builds; VERSION from this manifest)
-spec_version = 109
-impl_version = 4
+spec_version = 110
+impl_version = 5
 
 [token]
 symbol   = "MAI"
