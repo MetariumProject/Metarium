@@ -26,7 +26,7 @@
 // Substrate and Polkadot dependencies
 use frame_support::{
 	derive_impl, parameter_types,
-	traits::{ConstBool, ConstU128, ConstU32, ConstU64, ConstU8, VariantCountOf},
+	traits::{ConstBool, ConstU128, ConstU32, ConstU64, ConstU8, Contains, VariantCountOf},
 	weights::{
 		constants::{RocksDbWeight, WEIGHT_REF_TIME_PER_SECOND},
 		IdentityFee, Weight,
@@ -72,11 +72,28 @@ parameter_types! {
 #[allow(unused_parens)]
 type SingleBlockMigrations = ();
 
+/// Refuses the NFT calls that act on an account's off-chain signature when that account is `pq_only`.
+/// Such a signature is not a transaction's, so `AuthorizeBoundKey` never sees it. Nothing else is
+/// filtered, and Root is not (it can act as any account anyway).
+pub struct NoPreSignedForPqOnly;
+impl Contains<RuntimeCall> for NoPreSignedForPqOnly {
+	fn contains(call: &RuntimeCall) -> bool {
+		match call {
+			RuntimeCall::Nfts(
+				pallet_nfts::Call::mint_pre_signed { signer, .. } |
+				pallet_nfts::Call::set_attributes_pre_signed { signer, .. },
+			) => !super::PqKeys::is_pq_only(signer),
+			_ => true,
+		}
+	}
+}
+
 /// The default types are being injected by [`derive_impl`](`frame_support::derive_impl`) from
 /// [`SoloChainDefaultConfig`](`struct@frame_system::config_preludes::SolochainDefaultConfig`),
 /// but overridden as needed.
 #[derive_impl(frame_system::config_preludes::SolochainDefaultConfig)]
 impl frame_system::Config for Runtime {
+	type BaseCallFilter = NoPreSignedForPqOnly;
 	/// The block type for the runtime.
 	type Block = Block;
 	/// Block & extrinsics weights: base values and limits.

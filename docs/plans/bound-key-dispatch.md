@@ -1,8 +1,8 @@
 # Calls authorised by a bound key (runtime 110)
 
 **Status:** `dispatch_as` is built in `templates/solochain/pallets/pq-keys` and wired into the
-solochain runtime; spec 110 in `chains/metarium.toml`. `pq_only` (decision 8) is **planned** separately and not
-in this code. Nothing is on a live chain until that chain's own upgrade, on its operator's word.
+solochain runtime; spec 110 in `chains/metarium.toml`. So is the per-account `pq_only` flag
+(decision 8), off for every account. Nothing is on a live chain until that chain's own upgrade, on its operator's word.
 
 Runtime 109 lets an account bind an ML-DSA-87 key to its address ([pq-keys.md](pq-keys.md)). Runtime
 110 lets the account use that key: a transaction carries the account's own signature **and** the
@@ -81,22 +81,47 @@ from before could then be sent again: clients should use a mortal era.
 **7. Only as the outermost call.** `AuthorizeBoundKey` records the authorised account, `dispatch_as`
 takes the record, and it is cleared after the transaction. Reached any other way (inside `sudo_as`, a
 multisig, another `dispatch_as`), it fails with `NotAuthorized`. A `DispatchedAs` event therefore
-means that both keys signed (only Root, by writing storage, could make one otherwise). In a plain signed transaction it is refused by the pool.
+means that both keys signed (only Root, by writing storage, could make one otherwise). In a plain signed
+transaction it is refused by the pool.
 
-**8. `pq_only`.** A per-account setting to require both signatures is planned as a separate change.
+**8. `pq_only`** (`set_pq_only`, call 13.5; off for every account):
 
-**9. A lost bound key.** There is no recovery call, for anyone. The account's own
+- `set_pq_only(on)` works only inside a `dispatch_as` of the same account, both ways. Turning it
+  on therefore proves that the key and the client work before anything depends on them.
+- `AuthorizeBoundKey` then refuses the account's plain signed transactions in the pool and in blocks. Every other
+  transaction pays for two more storage reads.
+- **Sudo:** a `pq_only` sudo account sends `dispatch_as(sudo(call))`. Root is above the flag: `sudo_as`
+  still dispatches as any account.
+- **Multisig:** a multisig account sends no transactions and cannot bind. Each member sets its own flag and
+  then approves through `dispatch_as`.
+- **Proxies:** the runtime has no proxy pallet. Adding one needs a decision here first.
+- **Nested calls** are held to the outer transaction's rule.
+- **Pre-signed NFT calls** carry a signature that is not a transaction's, so a call filter refuses
+  them when the signer is `pq_only`. Root's calls are not filtered.
+- **Earlier acts stand:** what the account agreed to before the flag was set still counts: a multisig approval,
+  and for NFTs an approved delegate, an attribute approval, a price, a swap or a team role. Others can act on
+  those with plain signatures, so clear the ones not wanted when setting the flag.
+- **`revoke`** is refused while the flag is on, since it would leave the account with no way to sign.
+  `rotate` works.
+
+**9. A lost bound key.** There is no recovery call, for anyone. While the account is not `pq_only`, its own
 key still signs everything, but the binding stays, since `rotate` and `revoke` need the lost key.
-Back the key up and test the backup.
+If it is `pq_only`, it cannot send transactions. Back the key up and test the backup before setting the flag.
 
 **10. Rollback.** A runtime upgrade is undone only by another one: 109's code with a higher
 `spec_version`. All storage added here is additive and 109's code ignores it. After such a step
-`dispatch_as` no longer exists and plain signing goes on as before.
+`dispatch_as` no longer exists and `pq_only` is **not enforced**, so plain signatures work again for every
+account. The flag applies again after a later upgrade, to any flagged account that has a bound key at that
+point. A `bind` made under 110 starts with the flag off.
 
 **11. What later changes must keep.** The runtime's tests pin these, so breaking one is a decision:
 
 - an extension placed before `AuthorizeBoundKey` carries no data (it would not be signed), and one that reads
   the signer comes after it;
+- an extension that sets a signer comes before it. If a later one sets a
+  system signer, blocks still refuse a `pq_only` account, but the pool would not;
+- every call of the runtime is on a reviewed list. A new one that acts for an account other than its caller
+  (a proxy, a relayed or pre-signed call) needs a rule for `pq_only` accounts first;
 - pallet indices 16, 24, 44 and 60 stay unused: a short plain transaction for one of them would begin like a
   statement signed for this pallet.
 
@@ -117,4 +142,5 @@ Back the key up and test the backup.
 4. Sign the statement with both keys, assemble, and send with `author_submitExtrinsic`.
 
 Pool refusals: `Payment` the account does not exist (or cannot pay); `Stale` a used nonce; `Custom(110)` no bound key; `Custom(111)` not the bound key; `BadProof` either signature;
-`BadSigner` a `dispatch_as` in a plain signed transaction.
+`BadSigner` a `dispatch_as` in a plain signed transaction;
+`Custom(112)` a plain signed transaction of a `pq_only` account.

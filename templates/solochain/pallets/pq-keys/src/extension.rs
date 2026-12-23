@@ -1,6 +1,6 @@
 //! The transaction extension that authorises [`Call::dispatch_as`].
 
-use crate::{Authorized, Bindings, Call, Config, Epochs, Pallet, WeightInfo};
+use crate::{Authorized, Bindings, Call, Config, Dispatching, Epochs, Pallet, WeightInfo};
 use codec::{Decode, DecodeWithMemTracking, Encode, Output};
 use frame_support::{
 	dispatch::DispatchInfo, pallet_prelude::TransactionSource, traits::IsSubType, weights::Weight,
@@ -10,7 +10,7 @@ use frame_system::RawOrigin;
 use scale_info::TypeInfo;
 use sp_runtime::{
 	traits::{
-		AsTransactionAuthorizedOrigin, DispatchInfoOf, Dispatchable, Implication,
+		AsSystemOriginSigner, AsTransactionAuthorizedOrigin, DispatchInfoOf, Dispatchable, Implication,
 		PostDispatchInfoOf, TransactionExtension, ValidateResult, Zero,
 	},
 	transaction_validity::{InvalidTransaction, TransactionValidityError, ValidTransaction},
@@ -21,11 +21,13 @@ use sp_runtime::{
 pub const INVALID_NOT_BOUND: u8 = 110;
 /// `InvalidTransaction::Custom` code: the key in the call is not the account's bound key.
 pub const INVALID_KEY_MISMATCH: u8 = 111;
+/// `InvalidTransaction::Custom` code: the account is `pq_only` and this is a plain signed transaction.
+pub const INVALID_PQ_ONLY: u8 = 112;
 
 type CallOf<T> = <T as frame_system::Config>::RuntimeCall;
 
-/// Authorises a general transaction whose call is [`Call::dispatch_as`], and passes every other
-/// transaction through untouched.
+/// Authorises a general transaction whose call is [`Call::dispatch_as`], refuses the plain signed
+/// transactions of a `pq_only` account, and passes every other transaction through untouched.
 ///
 /// It checks the account's own signature and its bound key's over [`Pallet::dispatch_message`], then
 /// sets the origin to `Signed(account)`, so the extensions after it treat the transaction as any
@@ -34,6 +36,8 @@ type CallOf<T> = <T as frame_system::Config>::RuntimeCall;
 /// the signer or whose data must be signed** (version, genesis, era, nonce, tip, metadata hash).
 ///
 /// Nothing before it may carry data of its own: that data would not be signed by a `dispatch_as`.
+/// Nothing after it may set a signer: the pool would accept such a transaction of a `pq_only`
+/// account, though a block would still refuse it (`prepare`).
 ///
 /// It encodes to nothing, in the transaction and in the signed payload, so a plain signed
 /// transaction keeps the exact bytes it had before.
@@ -71,6 +75,7 @@ impl<T> Default for AuthorizeBoundKey<T> {
 impl<T: Config + Send + Sync> TransactionExtension<CallOf<T>> for AuthorizeBoundKey<T>
 where
 	CallOf<T>: Dispatchable<Info = DispatchInfo> + IsSubType<Call<T>>,
+	T::RuntimeOrigin: AsSystemOriginSigner<T::AccountId>,
 {
 	const IDENTIFIER: &'static str = "AuthorizeBoundKey";
 	type Implicit = ();
@@ -86,7 +91,7 @@ where
 			Some(Call::dispatch_as { call, .. }) => T::WeightInfo::authorize_bound_key(
 				(call.encoded_size() as u32).saturating_add(EXTENSION_DATA_LEN),
 			),
-			_ => Weight::zero(),
+			_ => T::WeightInfo::check_pq_only(),
 		}
 	}
 
@@ -100,6 +105,10 @@ where
 		inherited_implication: &impl Implication,
 		_source: TransactionSource,
 	) -> ValidateResult<Self::Val, CallOf<T>> {
+		// Signed before it got here means signed the plain way. `prepare` looks again at the end.
+		if origin.as_system_origin_signer().is_some_and(Pallet::<T>::is_pq_only) {
+			return Err(InvalidTransaction::Custom(INVALID_PQ_ONLY).into());
+		}
 		let Some(Call::dispatch_as { account, nonce, call, pk, owner_signature, signature }) =
 			call.is_sub_type()
 		else {
@@ -159,11 +168,20 @@ where
 	fn prepare(
 		self,
 		val: Self::Val,
-		_origin: &T::RuntimeOrigin,
+		origin: &T::RuntimeOrigin,
 		_call: &CallOf<T>,
 		_info: &DispatchInfoOf<CallOf<T>>,
 		_len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
+		// This is the origin the call will get, after every extension. An extension added after this
+		// one might have set a system signer that `validate` never saw: not for a `pq_only` account.
+		// (`check_pq_only` already charges for this read.)
+		if origin
+			.as_system_origin_signer()
+			.is_some_and(|who| val.as_ref() != Some(who) && Pallet::<T>::is_pq_only(who))
+		{
+			return Err(InvalidTransaction::Custom(INVALID_PQ_ONLY).into());
+		}
 		let authorized = val.is_some();
 		if let Some(who) = val {
 			Authorized::<T>::put(who);
@@ -181,6 +199,7 @@ where
 		// `dispatch_as` takes it, but not if it failed (rolled back) or never ran (call filter).
 		if pre {
 			Authorized::<T>::kill();
+			Dispatching::<T>::kill();
 		}
 		Ok(Weight::zero())
 	}

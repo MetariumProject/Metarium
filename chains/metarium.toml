@@ -35,7 +35,8 @@ impl_name    = "metarium"
 #   110: calls authorised by a bound key — new call 13.4 dispatch_as: a general transaction signed by
 #        the account's own key AND its bound key, with the account's usual nonce and fee. New
 #        transaction extension AuthorizeBoundKey (no bytes: plain signed transactions keep their
-#        encoding, transaction_version stays 1). Additive storage, no migration.
+#        encoding, transaction_version stays 1). New call 13.5 set_pq_only: an account may refuse its
+#        own plain signed transactions; off for every account. Additive storage, no migration.
 #   (since: MaxCommitSize 1 GiB → 1 TiB; Ledger-ready builds; VERSION from this manifest)
 spec_version = 110
 impl_version = 5

@@ -38,16 +38,19 @@ pub trait WeightInfo {
 	fn dispatch_as() -> Weight;
 	/// `AuthorizeBoundKey` on a `dispatch_as` whose signed payload is `l` bytes.
 	fn authorize_bound_key(l: u32) -> Weight;
+	fn set_pq_only() -> Weight;
+	/// `AuthorizeBoundKey` on every other transaction.
+	fn check_pq_only() -> Weight;
 }
 
 /// The runtime's weights.
 pub struct SubstrateWeight<T>(PhantomData<T>);
 impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
-	/// Reads `BindingOpen`, `Bindings`, `Epochs`; writes `Bindings`, `Epochs`; one ML-DSA and one owner verify.
+	/// Reads `BindingOpen`, `Bindings`, `Epochs`; writes those two and `PqOnly`; one ML-DSA and one owner verify.
 	fn bind() -> Weight {
 		Weight::from_parts(MLDSA87_VERIFY_REF_TIME + OWNER_VERIFY_REF_TIME, BINDING_PROOF_SIZE)
 			.saturating_add(T::DbWeight::get().reads(3_u64))
-			.saturating_add(T::DbWeight::get().writes(2_u64))
+			.saturating_add(T::DbWeight::get().writes(3_u64))
 	}
 	/// Reads `Bindings`, `Epochs`; writes `Bindings`, `Epochs`; two verifies.
 	fn rotate() -> Weight {
@@ -55,10 +58,10 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(T::DbWeight::get().reads(2_u64))
 			.saturating_add(T::DbWeight::get().writes(2_u64))
 	}
-	/// Reads `Bindings`, `Epochs`; writes `Bindings`, `Epochs`; one verify.
+	/// Reads `Bindings`, `Epochs`, `PqOnly`; writes `Bindings`, `Epochs`; one verify.
 	fn revoke() -> Weight {
 		Weight::from_parts(MLDSA87_VERIFY_REF_TIME, BINDING_PROOF_SIZE)
-			.saturating_add(T::DbWeight::get().reads(2_u64))
+			.saturating_add(T::DbWeight::get().reads(3_u64))
 			.saturating_add(T::DbWeight::get().writes(2_u64))
 	}
 	/// Writes `BindingOpen`.
@@ -77,6 +80,16 @@ impl<T: frame_system::Config> WeightInfo for SubstrateWeight<T> {
 			.saturating_add(Weight::from_parts(PAYLOAD_BYTE_REF_TIME, 0).saturating_mul(l.into()))
 			.saturating_add(T::DbWeight::get().reads(4_u64))
 	}
+	/// Writes `PqOnly`; the running-dispatch marker is whitelisted.
+	fn set_pq_only() -> Weight {
+		Weight::from_parts(40_000_000, 0)
+			.saturating_add(T::DbWeight::get().writes(1_u64))
+	}
+	/// Reads `PqOnly`, and `Bindings` for an account in it.
+	fn check_pq_only() -> Weight {
+		Weight::from_parts(15_000_000, BINDING_PROOF_SIZE)
+			.saturating_add(T::DbWeight::get().reads(2_u64))
+	}
 }
 
 // For tests and for runtimes without benchmarks.
@@ -84,7 +97,7 @@ impl WeightInfo for () {
 	fn bind() -> Weight {
 		Weight::from_parts(MLDSA87_VERIFY_REF_TIME + OWNER_VERIFY_REF_TIME, BINDING_PROOF_SIZE)
 			.saturating_add(RocksDbWeight::get().reads(3_u64))
-			.saturating_add(RocksDbWeight::get().writes(2_u64))
+			.saturating_add(RocksDbWeight::get().writes(3_u64))
 	}
 	fn rotate() -> Weight {
 		Weight::from_parts(2 * MLDSA87_VERIFY_REF_TIME, BINDING_PROOF_SIZE)
@@ -93,7 +106,7 @@ impl WeightInfo for () {
 	}
 	fn revoke() -> Weight {
 		Weight::from_parts(MLDSA87_VERIFY_REF_TIME, BINDING_PROOF_SIZE)
-			.saturating_add(RocksDbWeight::get().reads(2_u64))
+			.saturating_add(RocksDbWeight::get().reads(3_u64))
 			.saturating_add(RocksDbWeight::get().writes(2_u64))
 	}
 	fn set_binding_open() -> Weight {
@@ -110,5 +123,15 @@ impl WeightInfo for () {
 		Weight::from_parts(MLDSA87_VERIFY_REF_TIME + OWNER_VERIFY_REF_TIME, BINDING_PROOF_SIZE)
 			.saturating_add(Weight::from_parts(PAYLOAD_BYTE_REF_TIME, 0).saturating_mul(l.into()))
 			.saturating_add(RocksDbWeight::get().reads(4_u64))
+	}
+	/// Writes `PqOnly`; the running-dispatch marker is whitelisted.
+	fn set_pq_only() -> Weight {
+		Weight::from_parts(40_000_000, 0)
+			.saturating_add(RocksDbWeight::get().writes(1_u64))
+	}
+	/// Reads `PqOnly`, and `Bindings` for an account in it.
+	fn check_pq_only() -> Weight {
+		Weight::from_parts(15_000_000, BINDING_PROOF_SIZE)
+			.saturating_add(RocksDbWeight::get().reads(2_u64))
 	}
 }

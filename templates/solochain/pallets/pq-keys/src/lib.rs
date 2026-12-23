@@ -26,6 +26,9 @@
 //!   and authorised by the [`AuthorizeBoundKey`] transaction extension, which hands a normal signed
 //!   origin to the rest of the pipeline: nonce, era, fee, tip and metadata-hash checks are the
 //!   standard ones. Plain signed transactions are unchanged.
+//! - [`Pallet::set_pq_only`]: an account refuses its own plain signed transactions, so that only
+//!   `dispatch_as` acts for it. Off for every account until that account turns it on, from inside a
+//!   `dispatch_as`; turned off the same way. Root can still dispatch as any account.
 //!
 //! Root's own reach is a prerequisite, not something this pallet can fix: Root can replace the
 //! runtime or write storage directly. Root's signatories must therefore be quantum-safe (bound, and
@@ -72,7 +75,7 @@
 
 extern crate alloc;
 
-pub use extension::{AuthorizeBoundKey, INVALID_KEY_MISMATCH, INVALID_NOT_BOUND};
+pub use extension::{AuthorizeBoundKey, INVALID_KEY_MISMATCH, INVALID_NOT_BOUND, INVALID_PQ_ONLY};
 pub use pallet::*;
 pub use weights::WeightInfo;
 
@@ -249,6 +252,16 @@ pub mod pallet {
 	#[pallet::whitelist_storage]
 	pub type Authorized<T: Config> = StorageValue<_, T::AccountId, OptionQuery>;
 
+	/// The account whose `dispatch_as` is running its inner call now: what `set_pq_only` checks.
+	/// Never present between transactions.
+	#[pallet::storage]
+	#[pallet::whitelist_storage]
+	pub type Dispatching<T: Config> = StorageValue<_, T::AccountId, OptionQuery>;
+
+	/// Accounts whose plain signed transactions are refused. Empty until an account adds itself.
+	#[pallet::storage]
+	pub type PqOnly<T: Config> = StorageMap<_, Blake2_128Concat, T::AccountId, (), OptionQuery>;
+
 	#[pallet::event]
 	#[pallet::generate_deposit(pub(super) fn deposit_event)]
 	pub enum Event<T: Config> {
@@ -262,6 +275,8 @@ pub mod pallet {
 		BindingOpenSet { open: bool },
 		/// A call authorised by an account's bound key was dispatched as that account and succeeded.
 		DispatchedAs { who: T::AccountId, pk_hash: [u8; 32] },
+		/// An account turned the refusal of its plain signed transactions on or off.
+		PqOnlySet { who: T::AccountId, on: bool },
 	}
 
 	#[pallet::error]
@@ -287,8 +302,10 @@ pub mod pallet {
 		/// The account's own key did not sign the bind statement.
 		BadOwnerSignature,
 		/// `dispatch_as` was reached without the bound key's authorisation: inside another call, or
-		/// in a plain signed transaction.
+		/// in a plain signed transaction. Also `set_pq_only` outside the account's `dispatch_as`.
 		NotAuthorized,
+		/// The account is `pq_only`: without its key it could sign nothing. Turn that off first.
+		PqOnlyAccount,
 	}
 
 	#[pallet::call]
@@ -323,6 +340,8 @@ pub mod pallet {
 				Binding { scheme, pk_hash, bound_at: frame_system::Pallet::<T>::block_number() },
 			);
 			Epochs::<T>::insert(&who, next);
+			// A flag left from an earlier key says nothing about this one.
+			PqOnly::<T>::remove(&who);
 			Self::deposit_event(Event::Bound { who, scheme, pk_hash, epoch: next });
 			Ok(())
 		}
@@ -376,12 +395,13 @@ pub mod pallet {
 
 		/// Remove the binding. `pk` must be the bound key and `signature` its signature over
 		/// [`Pallet::revoke_message`] at the current epoch. The account can bind again only while
-		/// binding is open.
+		/// binding is open. Refused while the account is `pq_only`.
 		#[pallet::call_index(2)]
 		#[pallet::weight(T::WeightInfo::revoke())]
 		pub fn revoke(origin: OriginFor<T>, pk: PublicKeyOf, signature: SignatureOf) -> DispatchResult {
 			let who = ensure_signed(origin)?;
 			let bound = Bindings::<T>::get(&who).ok_or(Error::<T>::NotBound)?;
+			ensure!(!Self::is_pq_only(&who), Error::<T>::PqOnlyAccount);
 			let pk_hash = sp_io::hashing::blake2_256(&pk);
 			ensure!(pk_hash == bound.pk_hash, Error::<T>::KeyMismatch);
 			let epoch = Epochs::<T>::get(&who);
@@ -438,7 +458,9 @@ pub mod pallet {
 
 			let info = call.get_dispatch_info();
 			// The origin keeps its filters: `call` is held to what the account could call directly.
+			Dispatching::<T>::put(&who);
 			let result = call.dispatch(origin);
+			Dispatching::<T>::kill();
 			let actual_weight = |post: &PostDispatchInfo| {
 				Some(T::WeightInfo::dispatch_as().saturating_add(post.calc_actual_weight(&info)))
 			};
@@ -459,9 +481,33 @@ pub mod pallet {
 				}),
 			}
 		}
+
+		/// Refuse (or accept again) the signing account's plain signed transactions.
+		///
+		/// Only inside a `dispatch_as` of the same account, in both directions: turning it on is
+		/// thereby also proof that the bound key and the client that uses it work.
+		#[pallet::call_index(5)]
+		#[pallet::weight(T::WeightInfo::set_pq_only())]
+		pub fn set_pq_only(origin: OriginFor<T>, on: bool) -> DispatchResult {
+			let who = ensure_signed(origin)?;
+			ensure!(Dispatching::<T>::get().as_ref() == Some(&who), Error::<T>::NotAuthorized);
+			if on {
+				PqOnly::<T>::insert(&who, ());
+			} else {
+				PqOnly::<T>::remove(&who);
+			}
+			Self::deposit_event(Event::PqOnlySet { who, on });
+			Ok(())
+		}
 	}
 
 	impl<T: Config> Pallet<T> {
+		/// Whether `who`'s plain signed transactions are refused. Only while a key is bound:
+		/// `revoke` keeps the two together, but a runtime without that rule may have run in between.
+		pub fn is_pq_only(who: &T::AccountId) -> bool {
+			PqOnly::<T>::contains_key(who) && Bindings::<T>::contains_key(who)
+		}
+
 		/// Whether `who`'s own key signed `message`, as is or wrapped in `<Bytes>…</Bytes>`.
 		pub fn owner_signed(who: &T::AccountId, message: &[u8], signature: &T::OwnerSignature) -> bool {
 			if signature.verify(message, who) {

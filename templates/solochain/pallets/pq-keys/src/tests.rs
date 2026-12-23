@@ -639,3 +639,68 @@ fn dispatch_as_without_the_extensions_word_is_refused() {
 		assert_noop!(dispatch(RawOrigin::Signed(ALICE()).into()), Error::<Test>::NotAuthorized);
 	});
 }
+
+// ---- pq_only: the call alone ----
+
+#[test]
+fn pq_only_is_set_only_from_inside_the_accounts_own_dispatch() {
+	new_test_ext().execute_with(|| {
+		assert_noop!(PqKeys::set_pq_only(RawOrigin::Root.into(), true), DispatchError::BadOrigin);
+		let set = |on| PqKeys::set_pq_only(RawOrigin::Signed(ALICE()).into(), on);
+		assert_noop!(set(true), Error::<Test>::NotAuthorized);
+		Dispatching::<Test>::put(BOB());
+		assert_noop!(set(true), Error::<Test>::NotAuthorized);
+		// authorised but not yet dispatching is not enough either
+		Dispatching::<Test>::kill();
+		Authorized::<Test>::put(ALICE());
+		assert_noop!(set(true), Error::<Test>::NotAuthorized);
+
+		do_bind(&ALICE(), &key(1));
+		Dispatching::<Test>::put(ALICE());
+		assert_ok!(set(true));
+		System::assert_last_event(Event::PqOnlySet { who: ALICE(), on: true }.into());
+		assert!(PqKeys::is_pq_only(&ALICE()) && !PqKeys::is_pq_only(&BOB()));
+		assert_ok!(set(false));
+		assert!(!PqKeys::is_pq_only(&ALICE()));
+	});
+}
+
+#[test]
+fn a_pq_only_account_can_rotate_but_not_revoke() {
+	new_test_ext().execute_with(|| {
+		let (k1, k2) = (key(1), key(2));
+		do_bind(&ALICE(), &k1);
+		PqOnly::<Test>::insert(ALICE(), ());
+		let revoke = |k: &SigningKey<MlDsa87>| {
+			let epoch = Epochs::<Test>::get(ALICE());
+			let sig = sign(k, &PqKeys::revoke_message(&ALICE(), epoch, &hash(k)));
+			PqKeys::revoke(RawOrigin::Signed(ALICE()).into(), pk(k), sig)
+		};
+		assert_noop!(revoke(&k1), Error::<Test>::PqOnlyAccount);
+		let (s, p) = rotate_args(&ALICE(), &k1, &k2);
+		assert_ok!(PqKeys::rotate(
+			RawOrigin::Signed(ALICE()).into(),
+			pk(&k1),
+			s,
+			PqScheme::MlDsa87,
+			pk(&k2),
+			p
+		));
+		assert!(PqKeys::is_pq_only(&ALICE()));
+		PqOnly::<Test>::remove(ALICE());
+		assert_ok!(revoke(&k2));
+	});
+}
+
+#[test]
+fn binding_again_starts_with_pq_only_off() {
+	new_test_ext().execute_with(|| {
+		do_bind(&ALICE(), &key(1));
+		PqOnly::<Test>::insert(ALICE(), ());
+		// what 109's code leaves behind when the account revokes under it
+		Bindings::<Test>::remove(ALICE());
+		assert!(!PqKeys::is_pq_only(&ALICE()));
+		do_bind(&ALICE(), &key(2));
+		assert!(!PqKeys::is_pq_only(&ALICE()) && !PqOnly::<Test>::contains_key(ALICE()));
+	});
+}
