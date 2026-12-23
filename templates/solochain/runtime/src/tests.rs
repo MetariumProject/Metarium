@@ -309,6 +309,25 @@ fn a_spent_statement_is_refused_before_its_signatures_are_checked() {
 }
 
 #[test]
+fn an_emptied_account_is_refused_before_its_signatures_are_checked() {
+	new_test_ext().execute_with(|| {
+		let (bob, k) = (Bob.to_account_id(), key(1));
+		bind(&Bob.pair(), &k);
+		assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), bob.clone().into(), 0));
+		// removed, and its binding stays
+		assert!(!System::account_exists(&bob) && Bindings::<Runtime>::contains_key(&bob));
+		let mut tx = Hybrid::new(&Bob.pair(), &k, remark(1), 0, 0);
+		assert_eq!(invalid(tx.clone().tx()), InvalidTransaction::Payment);
+		// `Payment`, not `BadProof`: neither signature was looked at
+		tx.signature[0] ^= 1;
+		assert_eq!(invalid(tx.clone().tx()), InvalidTransaction::Payment);
+		// funded again, it works again
+		assert_ok!(Balances::force_set_balance(RuntimeOrigin::root(), bob.into(), UNIT));
+		assert_ok!(apply(Hybrid::new(&Bob.pair(), &k, remark(1), 0, 0).tx()));
+	});
+}
+
+#[test]
 fn a_transaction_refused_in_prepare_leaves_no_authorisation() {
 	new_test_ext().execute_with(|| {
 		let k = key(1);
@@ -500,6 +519,13 @@ fn every_signed_part_is_covered_by_both_signatures() {
 			Custom(pallet_pq_keys::INVALID_KEY_MISMATCH)
 		);
 		assert_eq!(bad(&|t| t.pk = vec![]), Custom(pallet_pq_keys::INVALID_KEY_MISMATCH));
+		// Charlie does not exist yet, then does
+		assert_eq!(bad(&|t| t.account = Charlie.to_account_id()), InvalidTransaction::Payment);
+		assert_ok!(Balances::force_set_balance(
+			RuntimeOrigin::root(),
+			Charlie.to_account_id().into(),
+			UNIT
+		));
 		assert_eq!(
 			bad(&|t| t.account = Charlie.to_account_id()),
 			Custom(pallet_pq_keys::INVALID_NOT_BOUND)
@@ -859,3 +885,163 @@ fn pre_signed_nft_calls_of_a_pq_only_signer_are_refused() {
 		assert_ne!(by_bob(&of_bob, 4).stripped(), DispatchError::from(filtered()).stripped());
 	});
 }
+
+// ---- what a later change must not break by accident ----
+
+/// Before changing this list, check the rules `AuthorizeBoundKey` depends on:
+/// - an extension before it must encode to nothing (its data would not be signed);
+/// - every extension that reads the signer, or whose data must be signed, comes after it;
+/// - an extension that sets a signer comes before it, so that it can refuse a `pq_only` one.
+#[test]
+fn the_transaction_extensions_are_in_a_reviewed_order() {
+	let order: Vec<_> = <TxExtension as TransactionExtension<RuntimeCall>>::metadata()
+		.into_iter()
+		.map(|e| e.identifier)
+		.collect();
+	assert_eq!(
+		order,
+		[
+			"AuthorizeCall",
+			"AuthorizeBoundKey",
+			"CheckNonZeroSender",
+			"CheckSpecVersion",
+			"CheckTxVersion",
+			"CheckGenesis",
+			"CheckMortality",
+			"CheckNonce",
+			"CheckWeight",
+			"ChargeTransactionPayment",
+			"CheckMetadataHash",
+			"WeightReclaim",
+		]
+	);
+	assert!(frame_system::AuthorizeCall::<Runtime>::new().encode().is_empty());
+}
+
+/// A short plain transaction is signed as is, and starts with its pallet's index. No pallet may have
+/// an index that one of this pallet's statements starts with, so that neither can be read as the other.
+#[test]
+fn no_pallet_index_starts_like_a_signed_statement() {
+	use frame_support::traits::PalletsInfoAccess;
+	new_test_ext().execute_with(|| {
+		let (who, h) = (Alice.to_account_id(), [0; 32]);
+		let reserved = [
+			PqKeys::bind_message(&who, PqScheme::MlDsa87, 0, &h)[0],
+			PqKeys::rotate_message(&who, 0, &h, PqScheme::MlDsa87, &h)[0],
+			PqKeys::revoke_message(&who, 0, &h)[0],
+			PqKeys::dispatch_message(&who, 0, 0, &h, &h)[0],
+			b"<Bytes>"[0],
+		];
+		assert_eq!(reserved, [16, 24, 24, 44, 60]);
+		for pallet in AllPalletsWithSystem::infos() {
+			assert!(!reserved.contains(&(pallet.index as u8)), "{} needs another index", pallet.name);
+		}
+	});
+}
+
+/// Stands for an extension added after ours that sets a signer from one classical signature.
+#[derive(
+	codec::Encode, codec::Decode, codec::DecodeWithMemTracking, Clone, Eq, PartialEq, Debug,
+	scale_info::TypeInfo,
+)]
+struct SetsSigner(AccountId);
+impl TransactionExtension<RuntimeCall> for SetsSigner {
+	const IDENTIFIER: &'static str = "SetsSigner";
+	type Implicit = ();
+	type Val = ();
+	type Pre = ();
+	fn weight(&self, _: &RuntimeCall) -> frame_support::weights::Weight {
+		Default::default()
+	}
+	fn validate(
+		&self,
+		_origin: RuntimeOrigin,
+		_call: &RuntimeCall,
+		_info: &frame_support::dispatch::DispatchInfo,
+		_len: usize,
+		_implicit: (),
+		_implication: &impl sp_runtime::traits::Implication,
+		_source: TransactionSource,
+	) -> sp_runtime::traits::ValidateResult<(), RuntimeCall> {
+		Ok((Default::default(), (), RuntimeOrigin::signed(self.0.clone())))
+	}
+	sp_runtime::impl_tx_ext_default!(RuntimeCall; prepare);
+}
+
+#[test]
+fn a_signer_set_by_a_later_extension_does_not_get_past_pq_only() {
+	use frame_support::dispatch::GetDispatchInfo;
+	use sp_runtime::traits::DispatchTransaction;
+	new_test_ext().execute_with(|| {
+		let k = key(1);
+		bind(&Alice.pair(), &k);
+		assert_ok!(apply(Hybrid::new(&Alice.pair(), &k, set_pq_only(true), 0, 0).tx()));
+		let prepared = |who: AccountId| {
+			let call = remark(1);
+			(pallet_pq_keys::AuthorizeBoundKey::<Runtime>::new(), SetsSigner(who))
+				.validate_and_prepare(RuntimeOrigin::none(), &call, &call.get_dispatch_info(), 0, 0)
+				.map(|_| ())
+		};
+		assert_eq!(prepared(Alice.to_account_id()), Err(PQ_ONLY.into()));
+		// only a `pq_only` account is held to it
+		assert_ok!(prepared(Bob.to_account_id()));
+	});
+}
+
+/// Every call of the runtime. **Adding one here is a decision about `pq_only` accounts:** can it act
+/// for an account other than the one that sent the transaction (a proxy, a relayed or pre-signed
+/// call, a call with `#[pallet::authorize]`)? If so it must refuse a `pq_only` one, or be filtered in
+/// `NoPreSignedForPqOnly`, before it goes on this list.
+#[test]
+fn every_call_was_reviewed_for_pq_only() {
+	use frame_support::traits::GetCallMetadata;
+	let calls: Vec<String> = RuntimeCall::get_module_names()
+		.iter()
+		.map(|m| format!("{m}: {}", RuntimeCall::get_call_names(m).join(" ")))
+		.collect();
+	assert_eq!(calls, REVIEWED_CALLS);
+}
+
+const REVIEWED_CALLS: &[&str] = &[
+	"System: remark set_heap_pages set_code set_code_without_checks set_storage \
+		kill_storage kill_prefix remark_with_event authorize_upgrade \
+		authorize_upgrade_without_checks apply_authorized_upgrade",
+	"Timestamp: set",
+	"Grandpa: report_equivocation report_equivocation_unsigned note_stalled",
+	"Balances: transfer_allow_death force_transfer transfer_keep_alive transfer_all \
+		force_unreserve upgrade_accounts force_set_balance force_adjust_total_issuance burn",
+	"Sudo: sudo sudo_unchecked_weight set_key sudo_as remove_key",
+	"Template: do_something cause_error",
+	"ValidatorSet: add_validator remove_validator",
+	"Session: set_keys purge_keys",
+	"Nfts: create force_create destroy mint force_mint burn transfer redeposit \
+		lock_item_transfer unlock_item_transfer lock_collection transfer_ownership set_team \
+		force_collection_owner force_collection_config approve_transfer cancel_approval \
+		clear_all_transfer_approvals lock_item_properties set_attribute force_set_attribute \
+		clear_attribute approve_item_attributes cancel_item_attributes_approval set_metadata \
+		clear_metadata set_collection_metadata clear_collection_metadata \
+		set_accept_ownership set_collection_max_supply update_mint_settings set_price \
+		buy_item pay_tips create_swap cancel_swap claim_swap mint_pre_signed \
+		set_attributes_pre_signed",
+	"Metarium: force_add_node_to_scribe_set set_scribe_admin \
+		force_remove_node_from_scribe_set node_updated set_principal_channel \
+		force_update_node force_add_node_to_custodian_set set_custodian_admin \
+		force_remove_node_from_custodian_set channel_added channel_book_uuid_set \
+		channel_configurator_updated force_unarchive_channel \
+		channel_transfer_acceptance_toggled channel_transferred channel_archived \
+		channel_pause_toggled node_added_to_channel_actant_set \
+		node_removed_from_channel_actant_set node_added_to_channel_listener_set \
+		node_removed_from_channel_listener_set channel_maker_updated \
+		channel_metadata_updated channel_functional_metadata_updated \
+		channel_adhoc_arikuri_policy_set channel_commit_policy_set \
+		channel_custodian_metadata_commit_thread_lock_requested \
+		channel_custodian_metadata_commit_thread_lock_release_requested \
+		force_release_channel_custodian_metadata_commit_thread_lock \
+		channel_custodian_metadata_updated channel_custodian_metadata_updated_with_arikuris \
+		arikuri_added arikuri_deleted arikuri_transfers_accepted arikuris_transferred \
+		force_update_arikuri channel_namespace_marked channel_parent_set channel_sealed_set \
+		channel_added_under",
+	"Multisig: as_multi_threshold_1 as_multi approve_as_multi cancel_as_multi \
+		poke_deposit",
+	"PqKeys: bind rotate revoke set_binding_open dispatch_as set_pq_only",
+];

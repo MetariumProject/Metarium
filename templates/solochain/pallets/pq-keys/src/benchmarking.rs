@@ -161,6 +161,8 @@ mod benchmarks {
 		let call: <T as frame_system::Config>::RuntimeCall =
 			dispatch_as_call::<T>(&who, &k, l).into();
 		let info = call.get_dispatch_info();
+		// the extension refuses an account that does not exist before it checks any signature
+		frame_system::Pallet::<T>::inc_providers(&who);
 		let ext = AuthorizeBoundKey::<T>::new();
 		#[block]
 		{

@@ -141,6 +141,7 @@ pub type TxExtension = (
 	frame_system::AuthorizeCall<Runtime>,
 	// Before everything that reads the signer or must be signed: it sets the signer of a
 	// `PqKeys::dispatch_as` (runtime 110). No bytes of its own, so signed transactions are unchanged.
+	// The order is pinned in tests.rs (`the_transaction_extensions_are_in_a_reviewed_order`).
 	pallet_pq_keys::AuthorizeBoundKey<Runtime>,
 	frame_system::CheckNonZeroSender<Runtime>,
 	frame_system::CheckSpecVersion<Runtime>,

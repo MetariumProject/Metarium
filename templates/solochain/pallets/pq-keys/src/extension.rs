@@ -11,7 +11,7 @@ use scale_info::TypeInfo;
 use sp_runtime::{
 	traits::{
 		AsSystemOriginSigner, AsTransactionAuthorizedOrigin, DispatchInfoOf, Dispatchable, Implication,
-		PostDispatchInfoOf, TransactionExtension, ValidateResult,
+		PostDispatchInfoOf, TransactionExtension, ValidateResult, Zero,
 	},
 	transaction_validity::{InvalidTransaction, TransactionValidityError, ValidTransaction},
 	DispatchResult,
@@ -35,10 +35,15 @@ type CallOf<T> = <T as frame_system::Config>::RuntimeCall;
 /// account, the priority follows the tip. **It must therefore come before every extension that reads
 /// the signer or whose data must be signed** (version, genesis, era, nonce, tip, metadata hash).
 ///
+/// Nothing before it may carry data of its own: that data would not be signed by a `dispatch_as`.
+/// Nothing after it may set a signer: the pool would accept such a transaction of a `pq_only`
+/// account, though a block would still refuse it (`prepare`).
+///
 /// It encodes to nothing, in the transaction and in the signed payload, so a plain signed
 /// transaction keeps the exact bytes it had before.
 ///
-/// The checks run cheapest first, because the pool runs them before anyone has paid: the nonce, the
+/// The checks run cheapest first, because the pool runs them before anyone has paid: that the
+/// account exists, the nonce, the
 /// key's hash, then the account's own signature, and ML-DSA only when all of those passed. The
 /// nonce comes first, so a spent statement is refused before any signature check. It is only a
 /// filter: `CheckNonce` alone decides whether the transaction's nonce is the right one.
@@ -100,7 +105,7 @@ where
 		inherited_implication: &impl Implication,
 		_source: TransactionSource,
 	) -> ValidateResult<Self::Val, CallOf<T>> {
-		// Signed before it got here means signed the plain way.
+		// Signed before it got here means signed the plain way. `prepare` looks again at the end.
 		if origin.as_system_origin_signer().is_some_and(Pallet::<T>::is_pq_only) {
 			return Err(InvalidTransaction::Custom(INVALID_PQ_ONLY).into());
 		}
@@ -120,7 +125,13 @@ where
 		if version.0 != Some(EXTENSION_VERSION) {
 			return Err(InvalidTransaction::BadProof.into());
 		}
-		if *nonce < frame_system::Pallet::<T>::account_nonce(account) {
+		// What `CheckNonce` asks of the account, asked before the signatures: an account that no longer
+		// exists cannot pay, and would otherwise be given a full check each time.
+		let state = frame_system::Account::<T>::get(account);
+		if state.providers.is_zero() && state.sufficients.is_zero() {
+			return Err(InvalidTransaction::Payment.into());
+		}
+		if *nonce < state.nonce {
 			return Err(InvalidTransaction::Stale.into());
 		}
 
@@ -157,11 +168,20 @@ where
 	fn prepare(
 		self,
 		val: Self::Val,
-		_origin: &T::RuntimeOrigin,
+		origin: &T::RuntimeOrigin,
 		_call: &CallOf<T>,
 		_info: &DispatchInfoOf<CallOf<T>>,
 		_len: usize,
 	) -> Result<Self::Pre, TransactionValidityError> {
+		// This is the origin the call will get, after every extension. An extension added after this
+		// one might have set a signer that `validate` never saw; no `pq_only` account gets through
+		// that way. (The flag was read in `validate`, so this read is not charged again.)
+		if origin
+			.as_system_origin_signer()
+			.is_some_and(|who| val.as_ref() != Some(who) && Pallet::<T>::is_pq_only(who))
+		{
+			return Err(InvalidTransaction::Custom(INVALID_PQ_ONLY).into());
+		}
 		let authorized = val.is_some();
 		if let Some(who) = val {
 			Authorized::<T>::put(who);
