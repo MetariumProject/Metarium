@@ -546,10 +546,11 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use codec::Encode;
 	use parking_lot::Mutex;
 	use sc_block_builder::BlockBuilderBuilder;
 	use sc_client_api::BlockchainEvents;
-	use sc_consensus::BoxJustificationImport;
+	use sc_consensus::{BoxJustificationImport, Verifier as _};
 	use sc_consensus_slots::{BackoffAuthoringOnFinalizedHeadLagging, SimpleSlotWorker};
 	use sc_keystore::LocalKeystore;
 	use sc_network_test::{Block as TestBlock, *};
@@ -570,7 +571,7 @@ mod tests {
 	};
 	use substrate_test_runtime_client::{
 		runtime::{Header, H256},
-		TestClient,
+		BlockBuilderExt, ClientBlockImportExt, TestClient,
 	};
 
 	const SLOT_DURATION_MS: u64 = 1000;
@@ -878,5 +879,61 @@ mod tests {
 
 		// The returned block should be imported and we should be able to get its header by now.
 		assert!(client.header(res.block.hash()).unwrap().is_some());
+	}
+
+	/// The verifier never sees the blocks this node makes itself. When one of those changes the
+	/// authorities, the next block has to be checked against the new list all the same.
+	#[tokio::test]
+	async fn verifier_uses_new_authorities_after_own_block_changed_them() {
+		let mut net = AuraTestNet::new(1);
+		let peers_client = net.peer(0).client().clone();
+		let verifier = net.make_verifier(peers_client.clone(), &());
+		let client = peers_client.as_client();
+		let genesis = client.chain_info().genesis_hash;
+
+		let sealed = |number, parent, slot: u64, author: Keyring| {
+			let mut header =
+				Header::new(number, Default::default(), Default::default(), parent, Digest {
+					logs: vec![standalone::pre_digest::<AuthorityPair>(slot.into())],
+				});
+			let signature = author.sign(header.hash().as_ref()).into();
+			header.digest_mut().push(
+				<sp_runtime::DigestItem as CompatibleDigestItem<
+					<AuthorityPair as Pair>::Signature,
+				>>::aura_seal(signature),
+			);
+			BlockImportParams::<TestBlock>::new(BlockOrigin::NetworkBroadcast, header)
+		};
+
+		// A block from the network, checked against Alice, Bob and Charlie: slot 5 is Charlie's.
+		verifier.verify(sealed(1, genesis, 5, Keyring::Charlie)).await.unwrap();
+
+		// This node makes its own block, which leaves only Alice and Bob. It is imported without
+		// going through the verifier.
+		let mut builder = BlockBuilderBuilder::new(&*client)
+			.on_parent_block(genesis)
+			.with_parent_block_number(0)
+			.build()
+			.unwrap();
+		builder
+			.push_storage_change(
+				[
+					sp_core::hashing::twox_128(b"SubstrateTest"),
+					sp_core::hashing::twox_128(b"Authorities"),
+				]
+				.concat(),
+				Some(vec![Keyring::Alice.public(), Keyring::Bob.public()].encode()),
+			)
+			.unwrap();
+		let own = builder.build().unwrap().block;
+		let own_hash = own.hash();
+		client.import(BlockOrigin::Own, own).await.unwrap();
+		let authorities: Vec<AuthorityId<AuthorityPair>> =
+			client.runtime_api().authorities(own_hash).unwrap();
+		assert_eq!(authorities, vec![Keyring::Alice.public().into(), Keyring::Bob.public().into()]);
+
+		// Slot 5 is Bob's now, and no longer Charlie's.
+		verifier.verify(sealed(2, own_hash, 5, Keyring::Bob)).await.unwrap();
+		assert!(verifier.verify(sealed(2, own_hash, 5, Keyring::Charlie)).await.is_err());
 	}
 }
